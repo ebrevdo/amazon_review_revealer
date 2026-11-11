@@ -1,0 +1,14 @@
+{
+  "source": "Read-only capture from the affected mission carousel; product identifiers omitted.",
+  "viewport": {"left": 85, "top": 237, "width": 1523, "height": 526},
+  "cards": [
+    {"left": 85, "width": 273, "height": 667, "visibility": "hidden", "ariaHidden": "true", "ariaPosition": "9", "imageLoaded": true},
+    {"left": 378, "width": 273, "height": 547, "visibility": "hidden", "ariaHidden": "true", "ariaPosition": "8", "imageLoaded": true},
+    {"left": 671, "width": 273, "height": 599, "visibility": "hidden", "ariaHidden": "true", "ariaPosition": "17", "imageLoaded": true},
+    {"left": 964, "width": 273, "height": 586, "visibility": "visible", "ariaHidden": "false", "ariaPosition": "5", "imageLoaded": true},
+    {"left": 1257, "width": 273, "height": 596, "visibility": "hidden", "ariaHidden": "true", "ariaPosition": "11", "imageLoaded": true},
+    {"left": 1550, "width": 273, "height": 554, "visibility": "hidden", "ariaHidden": "true", "ariaPosition": "10", "imageLoaded": true},
+    {"left": 1843, "width": 273, "height": 549, "visibility": "hidden", "ariaHidden": "true", "ariaPosition": "7", "imageLoaded": true},
+    {"left": 2136, "width": 273, "height": 572, "visibility": "visible", "ariaHidden": "false", "ariaPosition": "6", "imageLoaded": true}
+  ]
+}
