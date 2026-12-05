@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const {test} = require('node:test');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const {newReviewState, collectedReviewStats, productASIN, isComplete, requestPool, compareCollectedProducts, sellerCountStats,
+const {newReviewState, collectedReviewStats, productASIN, isComplete, matchesReviewCounts, requestPool, compareCollectedProducts, sellerCountStats,
   createReviewFamilyResolver, mergeCachedHistory, mergeReviews, validReviewScan, syncCarouselVisibility} = require('../amazon-review-history.user.js');
 const source = fs.readFileSync(require.resolve('../amazon-review-history.user.js'), 'utf8');
 const origin = 'https://www.amazon.com';
@@ -151,7 +151,7 @@ function listingHarness({families = {}, familyIndex = [], productReviews = {}, a
   };
   const productFamilies = createReviewFamilyResolver({load: async () => familyIndex});
   class Host {
-    constructor(tag) { this.localName = tag; this.dataset = {}; this.elements = new Map(); this.children = []; }
+    constructor(tag) { this.localName = tag; this.dataset = {}; this.elements = new Map(); this.children = []; this.style = {}; }
     append(child) { this.children.push(child); child.parentElement = this; }
     attachShadow() {
       if (this.localName === 'li') throw new Error('List items cannot host a shadow root');
@@ -164,6 +164,7 @@ function listingHarness({families = {}, familyIndex = [], productReviews = {}, a
     remove() {
       if (this.anchor?.nextElementSibling === this) this.anchor.nextElementSibling = null;
       if (this.anchor?.previousElementSibling === this) this.anchor.previousElementSibling = null;
+      if (this.parentElement?.action === this) this.parentElement.action = null;
     }
   }
   const makeGroup = ({viewport = null} = {}) => {
@@ -187,7 +188,8 @@ function listingHarness({families = {}, familyIndex = [], productReviews = {}, a
   const tabs = {closest: selector => selector === '#intent-switcher' ? tabAnchor : clippedTabStrip};
   const makeCard = (asin, dataAttribute = true, {list = false, parent = container, active = true, carousel = false, mission = false, rated = true} = {}) => {
     const attributes = new Map();
-    const card = {asin, active, isConnected: true, parentElement: parent, style: {}, height: 100, closest(selector) {
+    const card = {asin, active, isConnected: true, parentElement: parent, style: {position: ''}, height: 100,
+      clientLeft: 0, clientTop: 0, append(action) { this.action = action; action.parentElement = this; }, closest(selector) {
       if (selector === '.a-carousel-card') return carousel ? card : null;
       if (selector === '.intent-content') return mission ? {} : null;
       return null;
@@ -202,9 +204,11 @@ function listingHarness({families = {}, familyIndex = [], productReviews = {}, a
         return attributes.get(name) ?? null;
       },
       setAttribute: (name, value) => attributes.set(name, String(value)), contains: node => node === card.row,
-      querySelector: selector => selector === '.a-icon-star-small, .a-icon-star-mini, .a-icon-star'
-        ? rated ? card.icon : null : card.link,
-      querySelectorAll: () => [card.link], matches: selector => selector === '.a-carousel-card' ? carousel : true};
+      querySelector: selector => selector.startsWith('a[href') ? card.link
+        : ({'.a-icon-star-small, .a-icon-star-mini, .a-icon-star': rated ? card.icon : null,
+          'img.s-image': rated ? card.image : null, '.image img, img': card.image})[selector] || null,
+      querySelectorAll: selector => selector.includes(' img') ? [card.image] : [card.link],
+      matches: selector => selector === '.a-carousel-card' ? carousel : true};
     if (carousel) {
       const position = parent.children.length + 1;
       const hidden = !!parent.parentElement && (position - 1) * 100 >= parent.parentElement.width;
@@ -219,7 +223,12 @@ function listingHarness({families = {}, familyIndex = [], productReviews = {}, a
       if (list && !selector.split(',').some(part => part.trim() === 'li')) return null;
       return card;
     }};
-    card.discovery = rated ? card.icon : {tagName: 'IMG', isConnected: true, closest: selector => selector === 'a[href]' ? card.link : card};
+    card.image = {tagName: 'IMG', isConnected: true, closest: selector => selector === 'a[href]' ? card.link : card,
+      getBoundingClientRect() {
+        const {left} = card.getBoundingClientRect();
+        return {right: left + 88, bottom: 50, width: 76, height: 42};
+      }};
+    card.discovery = rated ? card.icon : card.image;
     cards.push(card); parent.children.push(card); return card;
   };
   const runRequest = task => task();
@@ -236,7 +245,7 @@ function listingHarness({families = {}, familyIndex = [], productReviews = {}, a
     for (const asin of target.cacheAliases || []) if (asin !== key) cache.delete(asin);
   };
   const context = {
-    location: {origin}, VERSION: 'test', MAX_CARD_REQUESTS: 3, newReviewState, collectedReviewStats, isComplete, productASIN,
+    location: {origin}, VERSION: 'test', MAX_CARD_REQUESTS: 3, newReviewState, collectedReviewStats, isComplete, matchesReviewCounts, productASIN,
     compareCollectedProducts, requestPool, sellerCountStats, ratingCounts: records => {
       const counts = [0, 0, 0, 0, 0]; for (const record of records) counts[record.stars - 1]++; return counts;
     },
@@ -250,7 +259,7 @@ function listingHarness({families = {}, familyIndex = [], productReviews = {}, a
     setTimeout: setTimer,
     requestAnimationFrame: callback => setTimer(callback, 16),
     window: {addEventListener: (event, callback) => { if (event === 'resize') resize = callback; }},
-    clearTimeout: id => timers.delete(id), AbortController,
+    clearTimeout: id => timers.delete(id), AbortController, getComputedStyle: () => ({position: 'static'}),
     productFamilies, mergeCachedHistory,
     readReviews: doc => ({records: doc.records || [], invalid: 0}), checkResponse() {},
     reviewClient: (signal, onRequest, pool) => ({parseHTML: value => value, request: (url, options, decode = value => value) => pool(async () => {
@@ -274,6 +283,7 @@ function listingHarness({families = {}, familyIndex = [], productReviews = {}, a
     }),
     renderReviewAverage(scope, data) { scope.data = {...data}; },
     REVIEW_AVERAGE_STYLES: '', reviewAverageMarkup: () => '',
+    ResizeObserver: class { observe() {} unobserve() {} },
     IntersectionObserver: class { constructor(callback) { intersection = callback; } observe() {} unobserve() {} },
     MutationObserver: class { constructor(callback) { mutation = callback; } observe(target, options) { mutationOptions = options; } }
   };
@@ -281,8 +291,12 @@ function listingHarness({families = {}, familyIndex = [], productReviews = {}, a
     + '\nstartListingRatings;', context);
   const show = (...visible) => intersection(cards.filter(card => card.isConnected).map(card => ({target: card,
     isIntersecting: visible.includes(card), intersectionRatio: visible.includes(card) ? .8 : 0})));
+  const button = card => card.action.shadowRoot.querySelector('button');
+  const click = (...selected) => {
+    for (const card of selected) if (!button(card).disabled) button(card).click({preventDefault() {}, stopPropagation() {}});
+  };
   const sortSelect = () => (bar.visible ? bar.host.children[0] : content.previousElementSibling).shadowRoot.querySelector('select');
-  return {makeCard, cache, cacheReads, calls, saved, start, show, runRequest, container, makeGroup, bar, tabAnchor, content, clippedTabStrip, sortSelect, identityCalls,
+  return {makeCard, cache, cacheReads, calls, saved, start, show, click, button, runRequest, container, makeGroup, bar, tabAnchor, content, clippedTabStrip, sortSelect, identityCalls,
     async sortTo(mode) { const select = sortSelect(); select.value = mode; select.change(); await settle(); },
     async tick(ms) {
       now += ms;
@@ -303,25 +317,42 @@ function listingHarness({families = {}, familyIndex = [], productReviews = {}, a
   };
 }
 
-test('starts only visible cards, reuses cached ratings, and deduplicates repeated products', async () => {
+test('loads only local ratings until clicked, and refreshes only the selected collection', async () => {
   const h = listingHarness(), first = h.makeCard('B000CARD01', false), duplicate = h.makeCard('B000CARD01'), offscreen = h.makeCard('B000CARD02');
   h.cache.set('B000CARD01', {records: [row('RCACHED123', 4)], expected: [0, 0, 0, 1, 0]});
   h.start(); await settle(); assert.equal(h.calls.length, 0);
   h.show(first, duplicate); await settle();
-  assert.equal(h.calls.length, 1);
-  assert.equal(h.calls[0].options.runRequest, h.runRequest);
+  assert.deepEqual(h.identityCalls, []);
+  assert.equal(h.calls.length, 0);
   assert.equal(first.row.nextElementSibling.data.mean, 4);
   assert.equal(duplicate.row.nextElementSibling.data.mean, 4);
+  assert.equal(first.row.nextElementSibling.data.running, false);
+  assert.equal(first.action.shadowRoot.querySelector('span').textContent, '↻');
+  assert.equal(h.button(first).title, 'Refresh collected reviews');
+  assert.equal(first.action.style.left, '88px');
+  assert.equal(first.action.style.top, '50px');
+  h.show(offscreen); await settle();
   assert.equal(offscreen.row.nextElementSibling.hidden, true);
+  const icon = offscreen.action.shadowRoot.querySelector('span');
+  assert.equal(icon.textContent, '★');
+  assert.equal(icon.className, 'review-bubble');
+  assert.equal(h.button(offscreen).title, 'Collect reviews');
+  assert.deepEqual(h.identityCalls, []);
+  assert.equal(h.calls.length, 0);
+  h.show(first, duplicate); h.click(first, duplicate); await settle();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls[0].options.runRequest, h.runRequest);
+  assert.equal(h.button(duplicate).disabled, true);
   h.calls[0].target.records.set('RNEW12345', row('RNEW12345', 2)); h.calls[0].options.onUpdate();
   await h.tick(200);
   assert.equal(first.row.nextElementSibling.data.mean, 3);
   h.calls[0].resolve(); await settle();
-  h.show(offscreen); await settle();
-  assert.equal(h.calls.length, 2);
   h.show(first, duplicate); await settle();
-  assert.equal(h.calls.length, 2, 'completed products must not restart on scrolling back');
-  await h.tick(300);
+  assert.equal(h.calls.length, 1, 'completed products must not restart on scrolling back');
+  h.click(duplicate); await settle();
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls[1].target.asin, first.asin);
+  h.calls[1].resolve(); await settle();
 });
 
 for (const empty of [false, true]) test(`keeps a prefetched ${empty ? 'confirmed zero' : 'rating'} visible while loading its full snapshot`, async () => {
@@ -331,7 +362,7 @@ for (const empty of [false, true]) test(`keeps a prefetched ${empty ? 'confirmed
   h.cache.set(card.asin, {records: empty ? [] : [row('RCACHED123', 5)], expected: [0, 0, 0, 0, empty ? 0 : 1]});
   h.start(); await h.sortTo('count');
   assert.equal(h.cacheReads.length, 1);
-  h.show(card); await settle();
+  h.show(card); h.click(card); await settle();
   const root = card.row.nextElementSibling;
   assert.equal(h.calls.length, 0, 'hold the snapshot read before starting network collection');
   assert.equal(root.data.mean, empty ? null : 5);
@@ -346,12 +377,12 @@ for (const empty of [false, true]) test(`keeps a prefetched ${empty ? 'confirmed
   h.calls[0].resolve(); await settle();
 });
 
-test('shares an in-flight sorting cache read with a newly visible collector', async () => {
+test('shares an in-flight sorting cache read with a user-started collector', async () => {
   let release;
   const h = listingHarness({beforeCacheRead: () => new Promise(resolve => { release = resolve; })});
   const card = h.makeCard('B000CARD01');
   h.cache.set(card.asin, {records: [row('RCACHED123', 4)], expected: [0, 0, 0, 1, 0]});
-  h.start(); await h.sortTo('score'); h.show(card); await settle();
+  h.start(); await h.sortTo('score'); h.show(card); h.click(card); await settle();
   assert.equal(h.cacheReads.length, 1);
   assert.equal(h.calls.length, 0);
   release(); await settle();
@@ -380,11 +411,10 @@ test('prioritizes visible cache reads over a large offscreen sorting backlog wit
   releases.pop()(); await settle();
   assert.equal(visible.row.nextElementSibling.data.mean, 4, 'display immediately without waiting for the full sort');
   assert.equal(visible.row.nextElementSibling.querySelector('.card-status').hidden, true);
-  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls.length, 0);
   while (releases.length) { releases.splice(0).forEach(resolve => resolve()); await settle(); }
   assert.equal(peak, 3);
   assert.equal(h.cacheReads.length, cards.length, 'each product must be decoded once');
-  h.calls[0].resolve(); await settle();
 });
 
 test('displays newly discovered family cache before any review response and reuses known family reads', async () => {
@@ -393,7 +423,7 @@ test('displays newly discovered family cache before any review response and reus
     const h = listingHarness({families: {[asin]: {parent, asins: [asin]}}, familyIndex: known ? [[asin, parent, Date.now()]] : []});
     const card = h.makeCard(asin);
     h.cache.set(key, {records: [row('RFAMILY01', 3)], expected: [0, 0, 1, 0, 0]});
-    h.start(); h.show(card); await settle();
+    h.start(); h.show(card); h.click(card); await settle();
     assert.equal(h.calls.length, 1);
     assert.equal(card.row.nextElementSibling.data.mean, 3, 'family ratings must appear while review requests are still pending');
     assert.equal(card.row.nextElementSibling.querySelector('.card-status').hidden, true);
@@ -405,7 +435,7 @@ test('displays newly discovered family cache before any review response and reus
 
 test('continues started collections off-screen and reuses their finished results', async () => {
   const h = listingHarness(), card = h.makeCard('B000CARD01');
-  h.start(); h.show(card); await settle();
+  h.start(); h.show(card); h.click(card); await settle();
   const call = h.calls[0];
   h.show(); await h.tick(2000);
   assert.equal(call.signal.aborted, false, 'leaving the viewport must not cancel started work');
@@ -422,9 +452,11 @@ test('continues started collections off-screen and reuses their finished results
 
 test('finishes the original product when Amazon recycles its card for another product', async () => {
   const h = listingHarness(), card = h.makeCard('B000CARD01');
-  h.start(); h.show(card); await settle();
+  h.start(); h.show(card); h.click(card); await settle();
   const first = h.calls[0];
   card.asin = 'B000CARD02'; await h.changed(); h.show(card); await settle();
+  assert.equal(h.calls.length, 1);
+  h.click(card); await settle();
   const second = h.calls[1];
   assert.equal(card.row.nextElementSibling.dataset.asin, 'B000CARD02');
   assert.equal(second.target.asin, 'B000CARD02');
@@ -442,7 +474,7 @@ test('finishes the original product when Amazon recycles its card for another pr
 
 test('reuses finished statistics after Amazon replaces the entire card element', async () => {
   const h = listingHarness(), original = h.makeCard('B000CARD01');
-  h.start(); h.show(original); await settle();
+  h.start(); h.show(original); h.click(original); await settle();
   const call = h.calls[0];
   call.target.records.set('RNEW12345', row('RNEW12345', 4));
   call.target.expected = [0, 0, 0, 1, 0]; call.resolve(); await settle();
@@ -464,7 +496,7 @@ for (const atomicMoves of [false, true]) test(`sorts cached and live scores and 
   assert.deepEqual(h.container.children, [unknown, module, high, low]);
   assert.equal(h.calls.length, 0, 'sorting saved data must not download off-screen products');
   assert.equal(h.container.style.overflowAnchor, 'none');
-  h.show(unknown); await settle();
+  h.show(unknown); h.click(unknown); await settle();
   const call = h.calls[0];
   call.target.records.set('RNEW12345', row('RNEW12345', 5)); call.options.onUpdate(); await h.tick(200);
   assert.deepEqual(h.container.children, [unknown, module, high, low], 'batch partial updates for one second');
@@ -492,7 +524,7 @@ test('moving cards up or down in a live sort preserves their connected state', a
   await h.sortTo('amazon');
   assert.deepEqual(h.container.children, [low, high]);
   assert.equal(disconnects, 0, 'restoring Amazon order must also preserve card state');
-  await h.sortTo('score'); h.show(low, high); await settle();
+  await h.sortTo('score'); h.show(low, high); h.click(low, high); await settle();
   const call = h.calls.find(call => call.target.asin === low.asin);
   call.target.records.set('RLOW12345', row('RLOW12345', 5)); call.options.onUpdate();
   await h.tick(200); await h.tick(1000);
@@ -507,7 +539,7 @@ test('most reviews first follows displayed counts during collection and after co
     for (let i = 0; i < count; i++) call.target.records.set(`RCOUNT${i}`, row(`RCOUNT${i}`, 5));
     call.options.onUpdate();
   };
-  h.start(); h.show(first, second); await settle();
+  h.start(); h.show(first, second); h.click(first, second); await settle();
   add(h.calls[0], 2); add(h.calls[1], 4);
   await h.tick(200); await h.sortTo('count');
   assert.deepEqual(h.container.children, [second, first]);
@@ -525,7 +557,7 @@ test('collects cards without a star widget and sorts confirmed zero counts last'
   h.cache.set(rated.asin, {records: [row('RRATED123', 4)], expected: [0, 0, 0, 1, 0]});
   h.start(); await h.sortTo('count');
   assert.deepEqual(h.container.children, [empty, unknown, rated], 'an unchecked card is not yet a confirmed zero');
-  h.show(empty); await settle();
+  h.show(empty); h.click(empty); await settle();
   assert.equal(h.calls.length, 1);
   h.calls[0].target.expected = [0, 0, 0, 0, 0]; h.calls[0].resolve();
   await settle(); await h.tick(1000);
@@ -542,7 +574,7 @@ test('keeps a cached confirmed zero out of the uncollected group during refresh'
   const h = listingHarness(), empty = h.makeCard('B000EMPTY1', false, {rated: false}), rated = h.makeCard('B000CARD01');
   h.cache.set(empty.asin, {records: [], expected: [0, 0, 0, 0, 0]});
   h.cache.set(rated.asin, {records: [row('RRATED123', 4)], expected: [0, 0, 0, 1, 0]});
-  h.start(); await h.sortTo('count'); h.show(empty); await settle(); await h.tick(1000);
+  h.start(); await h.sortTo('count'); h.show(empty); h.click(empty); await settle(); await h.tick(1000);
   assert.deepEqual(h.container.children, [rated, empty]);
   assert.equal(empty.row.nextElementSibling.querySelector('.card-status').textContent, '0 collected reviews · updating');
   const call = h.calls[0]; call.target.records.set('RNEW12345', row('RNEW12345', 5));
@@ -553,7 +585,7 @@ test('keeps a cached confirmed zero out of the uncollected group during refresh'
 
 test('a missing star widget does not imply zero when Amazon exposes written reviews', async () => {
   const h = listingHarness(), card = h.makeCard('B000CARD01', false, {rated: false});
-  h.start(); h.show(card); await settle();
+  h.start(); h.show(card); h.click(card); await settle();
   const call = h.calls[0];
   call.target.records.set('RFOUND123', row('RFOUND123', 3)); call.target.expected = [0, 0, 1, 0, 0];
   call.resolve(); await settle();
@@ -574,7 +606,7 @@ test('keeps sorting and collected counts when tabs hide filters and use link-onl
   const h = listingHarness(), first = h.makeCard('B000CARD01'), list = h.makeGroup();
   const shared = h.makeCard('B000CARD01', false, {list: true, parent: list, active: false});
   const fresh = h.makeCard('B000CARD02', false, {list: true, parent: list, active: false});
-  h.start(); h.show(first); await settle();
+  h.start(); h.show(first); h.click(first); await settle();
   h.calls[0].target.records.set('RSHARED12', row('RSHARED12', 4));
   h.calls[0].target.expected = [0, 0, 0, 1, 0]; h.calls[0].resolve(); await settle();
   await h.sortTo('count');
@@ -586,7 +618,8 @@ test('keeps sorting and collected counts when tabs hide filters and use link-onl
   assert.equal(h.sortSelect().value, 'count');
   assert.equal(shared.row.nextElementSibling.data.mean, 4);
   assert.equal(shared.row.nextElementSibling.data.count, 1);
-  assert.equal(h.calls.length, 2, 'the shared ASIN must retain its completed collection');
+  assert.equal(h.calls.length, 1, 'changing tabs must keep saved ratings without starting any collection');
+  h.click(fresh); await settle();
   assert.equal(h.calls[1].target.asin, 'B000CARD02');
   h.calls[1].target.records.set('RFRESH123', row('RFRESH123', 5));
   h.calls[1].target.expected = [0, 0, 0, 0, 1]; h.calls[1].resolve(); await settle();
@@ -669,7 +702,7 @@ test('a formerly off-screen card becomes visible when sorting moves it into the 
   assert.equal(low.getAttribute('aria-hidden'), 'true');
   assert.equal(low.getAttribute('aria-posinset'), '2');
   assert.equal(viewport.style.height, '160px', 'a taller card must not be clipped by the old viewport height');
-  h.show(low, high); await settle();
+  h.show(low, high); h.click(low, high); await settle();
   const call = h.calls.find(call => call.target.asin === low.asin);
   call.target.records.set('RLOW12345', row('RLOW12345', 5)); call.options.onUpdate();
   await h.tick(200); await h.tick(1000);
@@ -744,7 +777,7 @@ test('six verified variant cards share one scan and migrate legacy snapshots wit
   const family = {parent: native.parentAsin, asins};
   const h = listingHarness({families: {[asins[0]]: family}}), cards = asins.map(asin => h.makeCard(asin));
   asins.forEach((asin, i) => h.cache.set(asin, {records: [row('RSHARED12', 1), row(`RLEGACY${i}`, 3)], expected: [null, null, null, null, null]}));
-  h.start(); h.show(...cards); await settle();
+  h.start(); h.show(...cards); h.click(cards[0], cards[1]); await settle();
   assert.deepEqual(h.identityCalls, [asins[0]]);
   assert.equal(h.calls.length, 1);
   const call = h.calls[0];
@@ -767,7 +800,7 @@ test('a late sibling reuses a finished scan and cannot revive reviews removed by
   const h = listingHarness({families: {[asins[0]]: {parent, asins}}});
   const first = h.makeCard(asins[0]), later = h.makeCard(asins[1]);
   h.cache.set(asins[1], {records: [row('RREMOVED1', 1)], expected: [1, 0, 0, 0, 0]});
-  h.start(); h.show(first); await settle();
+  h.start(); h.show(first); h.click(first); await settle();
   const call = h.calls[0]; call.target.records.set('RFRESH123', row('RFRESH123', 5));
   call.target.expected = [0, 0, 0, 0, 1]; call.resolve(); await settle();
   h.show(later); await settle();
@@ -784,7 +817,7 @@ test('reorders a finished partial family when a late sibling contributes cached 
   const h = listingHarness({families: {[asins[0]]: {parent, asins}}});
   const first = h.makeCard(asins[0]), other = h.makeCard('B000CARD02'), later = h.makeCard(asins[1]);
   h.cache.set(later.asin, {records: [1, 2, 3].map(i => row(`RLEGACY${i}`, 3)), expected: [null, null, null, null, null]});
-  h.start(); h.show(first, other); await settle();
+  h.start(); h.show(first, other); h.click(first, other); await settle();
   for (const call of h.calls) {
     const count = call.target.asin === first.asin ? 1 : 2;
     for (let j = 0; j < count; j++) call.target.records.set(`RFRESH${call.target.asin}${j}`, row(`RFRESH${call.target.asin}${j}`, 4));
@@ -799,7 +832,7 @@ test('reorders a finished partial family when a late sibling contributes cached 
 
 test('similar-looking cards stay independent when no parent relationship is verified', async () => {
   const h = listingHarness(), first = h.makeCard('B000CARD01'), second = h.makeCard('B000CARD02');
-  h.start(); h.show(first, second); await settle();
+  h.start(); h.show(first, second); h.click(first, second); await settle();
   assert.equal(h.calls.length, 2);
   assert.deepEqual(h.calls.map(call => call.target.cacheKey), ['B000CARD01', 'B000CARD02']);
   h.show(); await h.tick(300);
@@ -809,13 +842,13 @@ test('passes every verified variant and product-page review to a listing collect
   const asins = ['B000CARD01', 'B000CARD02'], parent = 'B000FAM001';
   const h = listingHarness({families: {[asins[0]]: {parent, asins}}, productReviews: {[asins[0]]: [row('RPRODUCT1', 2)]}});
   const card = h.makeCard(asins[0]);
-  h.start(); h.show(card); await settle();
+  h.start(); h.show(card); h.click(card); await settle();
   assert.deepEqual([...h.calls[0].options.selectorVariants], asins);
   assert.equal(h.calls[0].target.records.get('RPRODUCT1').stars, 2);
   h.calls[0].resolve(); await settle();
   const returned = listingHarness({familyIndex: asins.map(asin => [asin, parent, Date.now()])});
   const sibling = returned.makeCard(asins[1]);
-  returned.start(); returned.show(sibling); await settle();
+  returned.start(); returned.show(sibling); returned.click(sibling); await settle();
   assert.equal(returned.identityCalls.length, 0);
   assert.deepEqual(new Set(returned.calls[0].options.selectorVariants), new Set(asins));
   returned.calls[0].resolve(); await settle();
@@ -825,17 +858,17 @@ test('a failed family can be retried from either sibling without losing collecte
   const asins = ['B000CARD01', 'B000CARD02'], parent = 'B000FAM001';
   const h = listingHarness({families: {[asins[0]]: {parent, asins}}});
   const first = h.makeCard(asins[0]), sibling = h.makeCard(asins[1]);
-  h.start(); h.show(first, sibling); await settle();
+  h.start(); h.show(first, sibling); h.click(first); await settle();
   const failed = h.calls[0];
   failed.target.records.set('RBEFOREFAIL', row('RBEFOREFAIL', 3));
   failed.reject(new Error('network failed')); await settle();
   for (const card of [first, sibling]) {
     const root = card.row.nextElementSibling;
-    assert.equal(root.querySelector('.card-retry').hidden, false);
+    assert.equal(h.button(card).title, 'Retry review collection');
     assert.equal(root.querySelector('.card-message').textContent, 'network failed');
     assert.equal(root.querySelector('.card-message').hidden, false);
   }
-  sibling.row.nextElementSibling.querySelector('.card-retry').click(); await settle();
+  h.click(sibling); await settle();
   assert.equal(h.calls.length, 2);
   assert.equal(h.calls[1].target.cached.records[0].id, 'RBEFOREFAIL');
   assert.deepEqual(new Set(h.calls[1].options.selectorVariants), new Set(asins));
@@ -843,32 +876,32 @@ test('a failed family can be retried from either sibling without losing collecte
   h.calls[1].target.expected = [0, 0, 0, 0, 1];
   h.calls[1].resolve(); await settle();
   assert.ok([first, sibling].every(card => card.row.nextElementSibling.data.complete));
-  assert.equal(first.row.nextElementSibling.querySelector('.card-retry').hidden, true);
+  assert.equal(h.button(first).title, 'Refresh collected reviews');
 });
 
 test('an empty failed card exposes a working retry control', async () => {
   const h = listingHarness(), card = h.makeCard('B000CARD01');
-  h.start(); h.show(card); await settle();
+  h.start(); h.show(card); h.click(card); await settle();
   h.calls[0].target.issues.push('unreadable response'); h.calls[0].resolve(); await settle();
   const root = card.row.nextElementSibling;
   assert.equal(root.querySelector('.card-message').textContent, 'unreadable response');
-  assert.equal(root.querySelector('.card-retry').hidden, false);
-  root.querySelector('.card-retry').click(); await settle();
+  assert.equal(h.button(card).title, 'Retry review collection');
+  h.click(card); await settle();
   assert.equal(h.calls.length, 2);
   h.calls[1].target.expected = [0, 0, 0, 0, 0]; h.calls[1].resolve(); await settle();
-  assert.equal(root.querySelector('.card-retry').hidden, true);
+  assert.equal(h.button(card).title, 'Refresh collected reviews');
 });
 
 test('resuming a paused card keeps its shared scan and in-flight cursor', async () => {
   const h = listingHarness(), card = h.makeCard('B000CARD01');
-  h.start(); h.show(card); await settle();
+  h.start(); h.show(card); h.click(card); await settle();
   h.runRequest.state.paused = true; h.runRequest.state.message = 'Resolve the CAPTCHA';
   h.calls[0].options.onUpdate(); await h.tick(200);
   const root = card.row.nextElementSibling;
   assert.equal(root.querySelector('.card-message').textContent, 'Resolve the CAPTCHA');
-  assert.equal(root.querySelector('.card-retry').hidden, false);
-  assert.equal(root.querySelector('.card-retry').textContent, 'Resume collection');
-  root.querySelector('.card-retry').click(); await settle();
+  assert.equal(h.button(card).disabled, false);
+  assert.equal(h.button(card).title, 'Resume review collection');
+  h.click(card); await settle();
   assert.equal(h.runRequest.state.paused, false);
   assert.equal(h.calls.length, 1);
   assert.equal(h.calls[0].signal.aborted, false);

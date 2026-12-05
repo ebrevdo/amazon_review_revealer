@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const {test} = require('node:test');
-const {parseDate, binReviews, bucketRange, barLayout, isComplete, streamFragments, mergeReviews, encodeCache, decodeCache, cacheEvictions} = require('../amazon-review-history.user.js');
+const {parseDate, binReviews, bucketRange, reviewPointGroups, isComplete, streamFragments, mergeReviews, encodeCache, decodeCache, cacheEvictions} = require('../amazon-review-history.user.js');
 const {sellerCountStats, requestPool, retryAfterMs, retryingRequestPool, validSellerCounts, newSellerScan, sellerPublishedCounts, setSellerPublishedCounts, sellerScanTotals, sellerScanComplete, sellerFeedbackPage, scanSellerFeedback, encodeSellerScan, decodeSellerScan} = require('../amazon-review-history.user.js');
 const records = require('./fixtures/B0B2NDZB3N.json');
 
@@ -20,6 +20,7 @@ test('groups the verified live dataset monthly and preserves all five rating cou
   assert.equal(bins[0].date, '2022-08-01');
   assert.equal(bins.at(-1).date, '2026-10-01');
   assert.deepEqual(bins.reduce((totals, b) => totals.map((n, i) => n + b.counts[i]), [0, 0, 0, 0, 0]), [38, 17, 18, 12, 88]);
+  assert.deepEqual(bins.at(-1).totals, [38, 17, 18, 12, 88]);
   assert.ok(bins.some(b => b.counts.every(n => n === 0)), 'empty months must be represented');
   assert.equal(bins.flatMap(b => b.ids.flat()).length, 173, 'drilldowns must include every collected ID exactly once');
 });
@@ -30,18 +31,19 @@ test('drilldown ranges include the entire calendar bucket, including leap days',
   assert.deepEqual(bucketRange('2026-10-31', 'day'), {from: '2026-10-31', to: '2026-10-31'});
 });
 
-test('widens low-star bars while preserving the five-star width and avoiding overlap', () => {
-  for (const step of [8, 20, 100]) {
-    const bars = barLayout(step);
-    assert.equal(bars[0].width / bars[4].width, 2);
-    assert.equal(bars[4].width, step * .82 / 5 * .9);
-    assert.ok(bars[0].offset >= -step / 2);
-    assert.ok(bars[4].offset + bars[4].width <= step / 2);
-    for (let i = 1; i < bars.length; i++) {
-      assert.ok(bars[i - 1].width > bars[i].width);
-      assert.ok(bars[i - 1].offset + bars[i - 1].width <= bars[i].offset);
-    }
-  }
+test('cumulative counts carry through an empty period while keeping period review IDs separate', () => {
+  const {bins} = binReviews([
+    {id: 'RFIRST123', date: '2026-10-01', stars: 1},
+    {id: 'RSECOND12', date: '2026-10-03', stars: 1},
+    {id: 'RTHIRD123', date: '2026-10-03', stars: 5}
+  ], 'day');
+  assert.deepEqual(bins.map(bin => bin.totals), [[1, 0, 0, 0, 0], [1, 0, 0, 0, 0], [2, 0, 0, 0, 1]]);
+  assert.deepEqual(bins.map(bin => bin.ids[0]), [['RFIRST123'], [], ['RSECOND12']]);
+});
+
+test('groups points by their cumulative height and skips ratings with no reviews in the period', () => {
+  assert.deepEqual([...reviewPointGroups({counts: [2, 0, 1, 3, 0], totals: [7, 7, 4, 7, 0]})], [[7, [0, 3]], [4, [2]]]);
+  assert.deepEqual([...reviewPointGroups({counts: [0, 0, 0, 0, 0], totals: [7, 7, 4, 7, 0]})], []);
 });
 
 test('selects day or week bins for shorter histories and aligns weeks to Monday', () => {

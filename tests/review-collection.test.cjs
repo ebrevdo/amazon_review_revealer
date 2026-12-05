@@ -41,6 +41,22 @@ function collector(pull) {
   return {collect, calls};
 }
 
+test('starts the primary lists in priority order on fresh scans and older checkpoints', async () => {
+  const h = collector(() => doc());
+  const order = [1, 5, 2, 4, 3];
+  await h.collect(newReviewState(asin), new AbortController().signal, {onUpdate() {}});
+  assert.deepEqual(h.calls.map(call => call.stars), order);
+
+  const target = newReviewState(asin);
+  const jobs = [5, 4, 3, 2, 1].map(stars => ({stars, sort: 'recent', variant: null, reviewer: 'all_reviews',
+    media: 'all_contents', paging: null, seen: [], signatures: [], expected: null, done: false}));
+  target.cached = {records: [], expected: [0, 0, 0, 0, 0], scan: {asin, updated: Date.now(), checked: [], jobs}};
+  h.calls.length = 0;
+  await h.collect(target, new AbortController().signal, {onUpdate() {}});
+  assert.equal(target.resumed, true);
+  assert.deepEqual(h.calls.map(call => call.stars), order);
+});
+
 test('a failed initial list still searches alternate sorts and learns its advertised count', async () => {
   const h = collector(job => {
     if (job.stars !== 5) return doc();
@@ -119,6 +135,20 @@ test('expired review cursors start a fresh scan while retaining saved history fo
   await h.collect(second, new AbortController().signal, {onUpdate() {}});
   assert.equal(second.resumed, false);
   assert.equal(second.records.size, 2);
+});
+
+test('updates the star totals when an existing review changes and reuses an unchanged snapshot', () => {
+  const target = newReviewState(asin);
+  const first = row('RREVIEW1', 5);
+  target.records.set(first.id, first);
+  const initial = collectedReviewStats(target);
+  target.records.set(first.id, {...first});
+  assert.equal(collectedReviewStats(target).records, initial.records);
+  target.records.set(first.id, {...first, stars: 2});
+  const updated = collectedReviewStats(target);
+  assert.deepEqual(updated.counts, [0, 1, 0, 0, 0]);
+  assert.equal(updated.mean, 2);
+  assert.equal(initial.records[0].stars, 5);
 });
 
 test('invalid saved progress is discarded without losing cached review metadata', async () => {
@@ -237,23 +267,61 @@ test('an older decode cannot remove a newer load after a cache write invalidates
   assert.equal(cacheLoads.size, 0);
 });
 
-test('committed cache writes invalidate replaced, migrated, and evicted pending loads', async () => {
+test('upgrading an existing cache builds the budget and leaves its snapshots in place', async () => {
+  const request = {}, existing = {result: [
+    {asin: 'B000CARD01', saved: 1, data: {size: 12}}, {asin: 'seller:365d:A1234', saved: 2, data: {size: 8}}
+  ]}, indexes = [], metadataWrites = [];
+  const products = {createIndex: (...args) => indexes.push(args), getAll: () => existing};
+  const db = {createObjectStore: name => {
+    assert.equal(name, 'metadata');
+    return {put(value, key) { metadataWrites.push([key, {...value}]); }};
+  }};
+  const open = vm.runInNewContext(section('  function openCache', '  async function readCacheEntry') + '\nopenCache;', {
+    cacheDBPromise: null, cacheEvictions: require('../amazon-review-history.user.js').cacheEvictions,
+    indexedDB: {open(name, version) {
+      assert.equal(name, 'amazon-review-history');
+      assert.equal(version, 2);
+      return request;
+    }}
+  });
+  const pending = open();
+  request.result = db;
+  request.transaction = {objectStore(name) { assert.equal(name, 'products'); return products; }};
+  request.onupgradeneeded({oldVersion: 1});
+  existing.onsuccess();
+  request.onsuccess();
+  assert.equal(await pending, db);
+  assert.deepEqual(indexes, [['saved', 'saved']]);
+  assert.deepEqual(metadataWrites, [['usage', {bytes: 20, count: 2}]]);
+});
+
+for (const overBudget of [false, true]) test(`committed cache writes invalidate ${overBudget ? 'replaced, migrated, and evicted' : 'only replaced and migrated'} pending loads`, async () => {
   const cacheLoads = new Map(['product', 'legacy', 'old', 'unrelated'].map(key => [key, Promise.resolve(key)]));
-  const request = {}, removed = [], transaction = {objectStore: () => ({
-    getAll: () => request, put() {}, delete: key => removed.push(key)
-  })};
+  const usage = {result: {bytes: 400, count: 4}}, reads = [], removed = [], updates = [];
+  const entry = (asin, size) => ({asin, saved: 1, data: {size}});
+  const oldest = {result: {value: entry('old', 100), delete: () => removed.push('old')}};
+  let cursorReads = 0;
+  const products = {get(key) {
+    const request = {result: entry(key, 100)};
+    reads.push(request);
+    return request;
+  }, put() {}, delete: key => removed.push(key), index: () => ({openCursor: () => { cursorReads++; return oldest; }})};
+  const transaction = {objectStore: name => name === 'products' ? products : {get: () => usage, put: value => updates.push(value)}};
   const write = vm.runInNewContext(section('  async function writeCacheEntry', '  function saveCache') + '\nwriteCacheEntry;', {
     cacheLoads, openCache: async () => ({transaction: () => transaction}),
-    cacheEvictions: () => ['old']
+    MAX_CACHE_BYTES: overBudget ? 350 : 500, MAX_CACHE_PRODUCTS: 4
   });
-  const work = write({asin: 'product', saved: 3, data: {size: 100}}, ['legacy']);
+  const work = write(entry('product', 250), ['legacy']);
   await settle();
-  request.result = [{asin: 'old', saved: 1, data: {size: 100}}];
-  request.onsuccess();
+  assert.deepEqual(reads.map(request => request.result.asin), ['product', 'legacy']);
+  for (const request of [...reads, usage]) request.onsuccess();
+  assert.equal(cursorReads, Number(overBudget));
+  if (overBudget) oldest.onsuccess();
+  assert.deepEqual({...updates[0]}, {bytes: overBudget ? 350 : 450, count: overBudget ? 2 : 3});
   assert.equal(cacheLoads.size, 4, 'uncommitted changes must not invalidate shared reads');
   transaction.oncomplete(); await work;
-  assert.deepEqual([...cacheLoads.keys()], ['unrelated']);
-  assert.deepEqual(removed, ['legacy', 'old']);
+  assert.deepEqual([...cacheLoads.keys()], overBudget ? ['unrelated'] : ['old', 'unrelated']);
+  assert.deepEqual(removed, overBudget ? ['legacy', 'old'] : ['legacy']);
 });
 
 test('a minimized product panel updates its summary without rebuilding hidden chart data', () => {
@@ -266,7 +334,7 @@ test('a minimized product panel updates its summary without rebuilding hidden ch
   $('.panel').hidden = true;
   const render = vm.runInNewContext(section('  function render() {', '  function renderCacheNote') + '\nrender;', {
     state: target, collectedReviewStats, performance, $, root: {}, currentASIN: asin,
-    productRequests: {state: {paused: false}}, GROUP_LABELS: {day: 'Daily'},
+    productRequests: {state: {paused: false}}, GROUP_LABELS: {day: 'Daily'}, binnedHistory: null,
     renderReviewAverage(root, data) { calls.push(['average', data.count]); }, updateInlineReviewAverage() {},
     renderCacheNote() {}, binReviews: () => { calls.push(['bins']); return {grouping: 'day', bins: []}; },
     renderLegend() {}, renderCoverage() {}, renderChart: () => calls.push(['chart'])
@@ -280,21 +348,26 @@ test('a minimized product panel updates its summary without rebuilding hidden ch
   $('.panel').hidden = false; render();
   assert.equal(calls.filter(([type]) => type === 'bins').length, 1);
   assert.equal(calls.filter(([type]) => type === 'chart').length, 1);
+  render();
+  assert.equal(calls.filter(([type]) => type === 'bins').length, 1, 'a status-only update reuses the existing bins');
 });
 
 test('minimizing releases chart data and DOM, then opening renders the current data again', () => {
   const panel = {}, resizeHandle = {}, launcher = {};
-  let cleared = 0, rendered = 0;
-  const controls = vm.runInNewContext('let chartData = {bins: ["old chart"]};\n'
+  let cleared = 0, selectionCleared = 0, rendered = 0;
+  const selection = {replaceChildren() { selectionCleared++; }};
+  const controls = vm.runInNewContext('let chartData = {bins: ["old chart"]}, binnedHistory = {};\n'
     + section('  function setPanelMinimized', '  function panelWidthBounds')
     + '\n({setPanelMinimized, chartData: () => chartData});', {
     panel, resizeHandle,
-    $: selector => selector === '.launcher' ? launcher : {replaceChildren() { cleared++; }},
+    $: selector => ({'.launcher': launcher, '.period-reviews': selection})[selector] || {replaceChildren() { cleared++; }},
     render() { rendered++; }
   });
   controls.setPanelMinimized(true);
   assert.equal(panel.hidden, true);
   assert.equal(cleared, 1);
+  assert.equal(selection.hidden, true);
+  assert.equal(selectionCleared, 1);
   assert.equal(controls.chartData(), null);
   assert.equal(rendered, 0);
   controls.setPanelMinimized(false);

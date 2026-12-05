@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amazon review ratings over time
 // @namespace    amazon-review-history
-// @version      0.7.12
+// @version      0.7.19
 // @description  Plot dated product reviews and compare seller feedback including Amazon cross-outs.
 // @match        https://www.amazon.com/*/dp/*
 // @match        https://www.amazon.com/dp/*
@@ -23,7 +23,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '0.7.12';
+  const VERSION = '0.7.19';
   const DAY = 86400000;
   const PAGE_SIZE = 10;
   const MAX_CONCURRENT_REQUESTS = 5;
@@ -34,6 +34,7 @@
   const FAMILY_INDEX_KEY = 'review-families';
   const STARS = ['one_star', 'two_star', 'three_star', 'four_star', 'five_star'];
   const COLORS = ['#d94747', '#df8426', '#bb9e12', '#79a83d', '#138b67'];
+  const CHART_COLORS = ['#bd2635', '#b25c00', '#8045a9', '#2469a6', '#087c59'];
   const MONTHS = 'January February March April May June July August September October November December'.split(' ');
   const REVIEW_SELECTOR = '[data-hook="review"], [id^="customer_review-"], [id^="customer_review_foreign-"]';
   const GROUP_LABELS = {day: 'Daily', week: 'Weekly (Monday–Sunday)', month: 'Monthly'};
@@ -46,19 +47,45 @@
     return counts;
   }
 
+  class ReviewRecords extends Map {
+    counts = [0, 0, 0, 0, 0];
+    revision = 0;
+
+    set(id, record) {
+      const previous = this.get(id);
+      if (previous?.date === record.date && previous?.stars === record.stars) return this;
+      if (previous) this.counts[previous.stars - 1]--;
+      this.counts[record.stars - 1]++;
+      this.revision++;
+      if (!previous) this.onInsert?.(id);
+      return super.set(id, record);
+    }
+  }
+
   function newReviewState(asin) {
-    return {asin, records: new Map(), expected: [null, null, null, null, null], issues: [],
+    return {asin, records: new ReviewRecords(), expected: [null, null, null, null, null], issues: [],
       running: true, started: performance.now(), requests: 0, lists: [], cacheTimer: null,
       cacheKey: asin, cacheAliases: new Set([asin])};
   }
 
-  function collectedReviewStats(target) {
-    const fresh = [...target.records.values()];
-    const records = target.cached ? mergeReviews(target.cached.records, fresh) : fresh;
-    const counts = ratingCounts(records);
-    return {records, counts, mean: sellerCountStats(counts).mean, count: records.length,
-      checked: fresh.length, added: records.length - (target.cached?.records.length || 0),
-      running: target.running, complete: !target.running && isComplete(fresh, target.expected, target.issues)};
+  function reviewSnapshot(target) {
+    const fresh = target.records, saved = target.cached?.records;
+    const snapshot = target.reviewSnapshot;
+    if (snapshot?.revision === fresh.revision && snapshot.saved === saved) return snapshot;
+    let records = null;
+    if (saved?.length) records = fresh.size ? mergeReviews(saved, fresh.values()) : saved;
+    target.reviewSnapshot = {saved, revision: fresh.revision, count: records?.length ?? fresh.size,
+      counts: records ? ratingCounts(records) : [...fresh.counts], records};
+    return target.reviewSnapshot;
+  }
+
+  function collectedReviewStats(target, includeRecords = true) {
+    const fresh = target.records, snapshot = reviewSnapshot(target);
+    const records = includeRecords ? (snapshot.records ??= [...fresh.values()]) : null;
+    return {records, counts: snapshot.counts,
+      mean: sellerCountStats(snapshot.counts).mean, count: snapshot.count, checked: fresh.size,
+      added: snapshot.count - (snapshot.saved?.length || 0), running: target.running,
+      complete: !target.running && matchesReviewCounts(fresh.counts, target.expected, target.issues)};
   }
 
   function productASIN(href, origin) {
@@ -310,11 +337,16 @@
       bin.counts[r.stars - 1]++;
       if (r.id) bin.ids[r.stars - 1].push(r.id);
     }
+    const totals = [0, 0, 0, 0, 0];
+    for (const bin of bins) bin.totals = bin.counts.map((count, star) => totals[star] += count);
     return {grouping, bins};
   }
 
   function isComplete(records, expected, issues = []) {
-    const counts = ratingCounts(records);
+    return matchesReviewCounts(ratingCounts(records), expected, issues);
+  }
+
+  function matchesReviewCounts(counts, expected, issues = []) {
     return !issues.length && expected.every((count, i) => count !== null
       && counts[i] === count);
   }
@@ -326,17 +358,15 @@
     return {from: from.toISOString().slice(0, 10), to: new Date(end - DAY).toISOString().slice(0, 10)};
   }
 
-  function barLayout(step) {
-    const baseWidth = step * .82 / 5 * .9;
-    const widths = STARS.map((_, i) => baseWidth * (.75 + 1.25 / (i + 1)));
-    const totalWidth = widths.reduce((sum, width) => sum + width, 0);
-    const gap = Math.max(0, Math.min(step * .82 / 5 * .1, (step - totalWidth) / 6));
-    let offset = -(totalWidth + gap * 4) / 2;
-    return widths.map(width => {
-      const bar = {offset, width};
-      offset += width + gap;
-      return bar;
+  function reviewPointGroups({counts, totals}) {
+    const groups = new Map();
+    counts.forEach((count, star) => {
+      if (!count) return;
+      const total = totals[star];
+      if (!groups.has(total)) groups.set(total, []);
+      groups.get(total).push(star);
     });
+    return groups;
   }
 
   function streamFragments(text, summary = null) {
@@ -364,7 +394,8 @@
   }
 
   function mergeReviews(cached, fresh) {
-    const records = new Map(cached.map(record => [record.id, record]));
+    const records = new Map();
+    for (const record of cached) records.set(record.id, record);
     for (const record of fresh) records.set(record.id, record);
     return [...records.values()];
   }
@@ -525,7 +556,7 @@
     let failures = 0, successes = 0;
     const configure = () => {
       pool.configure({...state, spacing: () => state.spacing + random() * 100});
-      onChange();
+      onChange(state);
     };
     configure();
     const transient = error => [429, 500, 502, 503, 504].includes(error.status)
@@ -744,11 +775,11 @@
   // The same pure functions are used by the script and the Node tests.
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
-      parseDate, binReviews, bucketRange, barLayout, isComplete, streamFragments, mergeReviews,
+      parseDate, binReviews, bucketRange, reviewPointGroups, isComplete, streamFragments, mergeReviews,
       encodeCache, decodeCache, cacheEvictions, sellerCountStats, requestPool, retryAfterMs,
       retryingRequestPool, validSellerCounts, newSellerScan, sellerPublishedCounts, setSellerPublishedCounts,
       sellerScanTotals, sellerScanComplete, sellerFeedbackPage, scanSellerFeedback, encodeSellerScan, decodeSellerScan,
-      newReviewState, collectedReviewStats, productASIN, compareCollectedProducts, validReviewScan, syncCarouselVisibility,
+      newReviewState, collectedReviewStats, matchesReviewCounts, productASIN, compareCollectedProducts, validReviewScan, syncCarouselVisibility,
       jsonScriptField, reviewFamilyFromScript, reviewFamilyFromHTML, createReviewFamilyResolver, validFamilyRows, mergeFamilyRows, mergeCachedHistory
     };
   }
@@ -769,18 +800,54 @@
   const cacheLoads = new Map();
 
   function openCache() {
-    if (!cacheDBPromise) cacheDBPromise = new Promise((resolve, reject) => {
-      const request = indexedDB.open('amazon-review-history', 1);
-      request.onupgradeneeded = () => request.result.createObjectStore('products', {keyPath: 'asin'});
+    if (cacheDBPromise) return cacheDBPromise;
+    const opening = new Promise((resolve, reject) => {
+      const request = indexedDB.open('amazon-review-history', 2);
+      let blocked = false;
+      request.onupgradeneeded = ({oldVersion}) => upgradeCache(request, oldVersion);
       request.onerror = () => reject(request.error);
-      request.onblocked = () => reject(new Error('Local cache is busy.'));
+      request.onblocked = () => {
+        blocked = true;
+        reject(new Error('Local cache is busy.'));
+      };
       request.onsuccess = () => {
         const db = request.result;
-        db.onversionchange = () => { db.close(); cacheDBPromise = null; };
+        if (blocked) {
+          db.close();
+          return;
+        }
+        db.onversionchange = () => {
+          db.close();
+          cacheDBPromise = null;
+        };
         resolve(db);
       };
     });
-    return cacheDBPromise;
+    cacheDBPromise = opening;
+    opening.catch(() => { if (cacheDBPromise === opening) cacheDBPromise = null; });
+    return opening;
+  }
+
+  function upgradeCache(request, oldVersion) {
+    const db = request.result;
+    const products = oldVersion ? request.transaction.objectStore('products') : db.createObjectStore('products', {keyPath: 'asin'});
+    products.createIndex('saved', 'saved');
+    const metadata = db.createObjectStore('metadata');
+    if (!oldVersion) {
+      metadata.put({bytes: 0, count: 0}, 'usage');
+      return;
+    }
+    const existing = products.getAll();
+    existing.onsuccess = () => {
+      const entries = existing.result.map(entry => ({asin: entry.asin, saved: entry.saved, bytes: entry.data.size}));
+      const removed = new Set(cacheEvictions(entries));
+      let bytes = 0;
+      for (const entry of entries) {
+        if (removed.has(entry.asin)) products.delete(entry.asin);
+        else bytes += entry.bytes;
+      }
+      metadata.put({bytes, count: entries.length - removed.size}, 'usage');
+    };
   }
 
   async function readCacheEntry(asin) {
@@ -846,9 +913,8 @@
     try {
       const parent = /^[A-Z0-9]{10}$/.test(asin) ? await productFamilies.lookup(asin) : null;
       const key = parent ? `family:${parent}` : asin;
-      const canonical = await loadDecodedEntry(key);
-      if (key === asin) return canonical;
-      const legacy = await loadDecodedEntry(asin);
+      if (key === asin) return await loadDecodedEntry(key);
+      const [canonical, legacy] = await Promise.all([loadDecodedEntry(key), loadDecodedEntry(asin)]);
       const merged = mergeCachedHistory(legacy, canonical);
       return merged ? {...merged, cacheKey: key, legacyASINs: legacy ? [asin] : []} : null;
     } catch { return null; }
@@ -857,26 +923,56 @@
   async function writeCacheEntry(entry, obsolete = []) {
     const db = await openCache();
     return new Promise((resolve, reject) => {
-      const transaction = db.transaction('products', 'readwrite');
-      const store = transaction.objectStore('products');
-      const changedKeys = new Set([entry.asin, ...obsolete]);
+      const transaction = db.transaction(['products', 'metadata'], 'readwrite');
+      const products = transaction.objectStore('products'), metadata = transaction.objectStore('metadata');
+      const invalidatedKeys = new Set([entry.asin, ...obsolete]);
       transaction.oncomplete = () => {
-        for (const key of changedKeys) cacheLoads.delete(key);
+        for (const key of invalidatedKeys) cacheLoads.delete(key);
         resolve();
       };
       transaction.onerror = transaction.onabort = () => reject(transaction.error);
-      const request = store.getAll();
-      request.onsuccess = () => {
-        const entries = request.result.filter(saved => !changedKeys.has(saved.asin))
-          .map(saved => ({asin: saved.asin, saved: saved.saved, bytes: saved.data.size}));
-        entries.push({asin: entry.asin, saved: entry.saved, bytes: entry.data.size});
-        store.put(entry);
-        for (const id of obsolete) if (id !== entry.asin) store.delete(id);
-        for (const id of cacheEvictions(entries)) {
-          store.delete(id);
-          changedKeys.add(id);
+      const usage = metadata.get('usage');
+      const replaced = [...invalidatedKeys].map(key => products.get(key));
+      const reads = [usage, ...replaced];
+      let pendingReads = reads.length;
+      function writeAfterReads() {
+        pendingReads--;
+        if (pendingReads) return;
+        // Keep usage and the entries it describes in the same transaction across tabs.
+        const previous = usage.result;
+        let bytes = previous.bytes + entry.data.size, count = previous.count + 1;
+        for (const {result} of replaced) {
+          if (!result) continue;
+          bytes -= result.data.size;
+          count--;
         }
-      };
+        products.put(entry);
+        for (const id of obsolete) if (id !== entry.asin) products.delete(id);
+        const overBudget = () => bytes > MAX_CACHE_BYTES || count > MAX_CACHE_PRODUCTS;
+        const saveUsage = () => {
+          if (bytes !== previous.bytes || count !== previous.count) metadata.put({bytes, count}, 'usage');
+        };
+        if (!overBudget()) {
+          saveUsage();
+          return;
+        }
+        const oldest = products.index('saved').openCursor();
+        oldest.onsuccess = () => {
+          const cursor = oldest.result;
+          if (!cursor) {
+            saveUsage();
+            return;
+          }
+          const saved = cursor.value;
+          cursor.delete();
+          invalidatedKeys.add(saved.asin);
+          bytes -= saved.data.size;
+          count--;
+          if (overBudget()) cursor.continue();
+          else saveUsage();
+        };
+      }
+      for (const request of reads) request.onsuccess = writeAfterReads;
     });
   }
 
@@ -885,7 +981,8 @@
     if (!target.asin || (!target.records.size && target.expected.every(n => n === null) && !target.scan)) return;
     const asin = target.cacheKey || target.asin, saved = Date.now(), expected = [...target.expected];
     const obsolete = [...(target.cacheAliases || [])];
-    const records = mergeReviews(target.cached?.records || [], [...target.records.values()]);
+    const savedRecords = target.cached?.records;
+    const records = savedRecords?.length ? mergeReviews(savedRecords, target.records.values()) : [...target.records.values()];
     const scan = target.scan ? JSON.parse(JSON.stringify(target.scan)) : null;
     // Serialize snapshots so an older write cannot overwrite a newer one.
     cacheWriteQueue = cacheWriteQueue.then(async () => {
@@ -943,18 +1040,25 @@
     </div>`;
   }
 
+  const reviewAverageElements = new WeakMap();
   function renderReviewAverage(scope, {mean, count, running, complete, progress}, compact = false) {
+    if (!reviewAverageElements.has(scope)) reviewAverageElements.set(scope, {
+      average: scope.querySelector('.review-average'), value: scope.querySelector('.review-average-value'),
+      fill: scope.querySelector('.review-average-fill'), source: scope.querySelector('.review-average-source')
+    });
+    const {average, value, fill, source} = reviewAverageElements.get(scope);
     let phase = '';
     if (running) phase = progress ? ` · ${progress}` : ' · updating';
     else if (!complete) phase = ' · partial';
-    scope.querySelector('.review-average').hidden = mean === null;
-    let value = '';
-    if (mean !== null) value = compact ? `Collected: ${mean.toFixed(2)}` : `${mean.toFixed(2)} out of 5`;
-    scope.querySelector('.review-average-value').textContent = value;
-    scope.querySelector('.review-average-fill').setAttribute('width', mean === null ? 0 : mean * 24);
-    scope.querySelector('.review-average-source').textContent = compact
+    const hidden = mean === null, width = hidden ? '0' : String(mean * 24);
+    const rating = hidden ? '' : compact ? `Collected: ${mean.toFixed(2)}` : `${mean.toFixed(2)} out of 5`;
+    const description = compact
       ? `${count.toLocaleString()} review${count === 1 ? '' : 's'}${phase}`
       : `from ${count.toLocaleString()} collected review${count === 1 ? '' : 's'}${phase}`;
+    if (average.hidden !== hidden) average.hidden = hidden;
+    if (value.textContent !== rating) value.textContent = rating;
+    if (fill.getAttribute('width') !== width) fill.setAttribute('width', width);
+    if (source.textContent !== description) source.textContent = description;
   }
 
   let inlineAverageView = null, reviewAverageData = null;
@@ -989,7 +1093,8 @@
   const PRODUCT_CARD_SELECTOR = '[data-component-type="s-search-result"], .a-carousel-card, .p13n-intuition-product-faceout__top-container, li';
   const PRODUCT_RATING_SELECTOR = '.a-icon-star-small, .a-icon-star-mini, .a-icon-star';
   const PRODUCT_LINK_SELECTOR = 'a[href*="/dp/"], a[href*="/gp/product/"], a[href*="/gp/aw/d/"], a[href*="/sspa/click"]';
-  const PRODUCT_DISCOVERY_SELECTOR = `${PRODUCT_RATING_SELECTOR}, ${PRODUCT_LINK_SELECTOR.split(', ').map(selector => `${selector} img`).join(', ')}`;
+  const PRODUCT_LINK_IMAGE_SELECTOR = PRODUCT_LINK_SELECTOR.split(', ').map(selector => `${selector} img`).join(', ');
+  const PRODUCT_DISCOVERY_SELECTOR = `${PRODUCT_RATING_SELECTOR}, img.s-image, ${PRODUCT_LINK_IMAGE_SELECTOR}`;
 
   function productCard(icon) {
     const card = icon.closest(PRODUCT_CARD_SELECTOR);
@@ -1006,6 +1111,12 @@
     let row = (rating || title)?.closest('.a-row, .a-section');
     if (!rating && (!row || row === card)) row = title;
     return asin && row && row !== card && card.contains(row) ? {card, row, asin} : null;
+  }
+
+  function productCardImage(card, asin) {
+    return card.querySelector('img.s-image') || [...card.querySelectorAll(PRODUCT_LINK_IMAGE_SELECTOR)]
+      .find(image => productASIN(image.closest('a[href]')?.getAttribute('href'), location.origin) === asin)
+      || card.querySelector('.image img, img');
   }
 
   function syncCarouselVisibility(parent) {
@@ -1036,14 +1147,18 @@
   }
 
   function startListingRatings() {
-    const jobs = new Map(), views = new Map();
-    const requests = retryingRequestPool(MAX_CARD_REQUESTS, {pauseOnChallenge: true, onChange: () => {
-      for (const job of new Set(jobs.values())) scheduleJobRender(job);
+    const jobs = new Map(), views = new Map(), imageViews = new Map();
+    let pauseMessage = '';
+    const requests = retryingRequestPool(MAX_CARD_REQUESTS, {pauseOnChallenge: true, onChange: state => {
+      if (pauseMessage === state.message) return;
+      pauseMessage = state.message;
+      for (const job of new Set(jobs.values())) if (job.controller) scheduleJobRender(job);
     }});
     const cacheReads = requestPool(3), originalOrder = new WeakMap(), scrollAnchors = new WeakMap();
     const carouselParents = new Set();
     let carouselFrame = null;
     let scanTimer = null, sortTimer = null, sortControl = null, sortMode = 'amazon', nextOrder = 0, sortGeneration = 0;
+    let collectionOrder = 0;
     const visible = job => {
       for (const view of job.views) if (view.visible && view.card.isConnected) return true;
       return false;
@@ -1106,32 +1221,44 @@
 
     function useCachedSortData(job, cached) {
       job.cacheChecked = true;
-      if (cached) {
-        const {mean} = sellerCountStats(ratingCounts(cached.records));
-        const complete = isComplete(cached.records, cached.expected);
-        job.sortData = {mean, count: cached.records.length, running: false, complete, knownEmpty: complete && !cached.records.length};
-        if (!job.target && !job.done) job.data = job.sortData;
-      }
+      if (!cached) return;
+      const counts = ratingCounts(cached.records);
+      const {mean} = sellerCountStats(counts);
+      const count = cached.records.length;
+      const complete = matchesReviewCounts(counts, cached.expected);
+      job.sortData = {mean, count, running: false, complete, knownEmpty: complete && !count};
+      if (!job.target && !job.done) job.data = job.sortData;
     }
 
     function loadJobCache(job, priority = false) {
       if (!job.cachePromise) {
-        job.cacheTask = async () => {
+        job.cacheTask = () => {
           job.cacheTask = null;
           if (job.done || (!job.target && !job.views.size)) return;
-          const cached = await loadCache(job.asin);
+          return loadCache(job.asin);
+        };
+        job.cachePromise = cacheReads(job.cacheTask).then(async cached => {
+          const parent = job.target ? null : await productFamilies.lookup(job.asin, true);
           if (job.done || job.redirected) return;
           if (job.target) {
-            job.target.cached = cached;
+            job.target.cached = mergeCachedHistory(job.target.cached, cached);
             job.cacheChecked = true;
-          } else useCachedSortData(job, cached);
+          } else {
+            useCachedSortData(job, cached);
+            if (parent && !await joinFamily(job, parent, cached)) return;
+          }
           renderJob(job);
-          // Offscreen jobs retain only their summary, not the decoded reviews.
-        };
-        job.cachePromise = cacheReads(job.cacheTask).finally(() => { job.cachePromise = null; });
+        }).finally(() => { job.cachePromise = null; });
       }
       if (priority && job.cacheTask) cacheReads.promote(job.cacheTask);
       return job.cachePromise;
+    }
+
+    function readPriorityCache(asin) {
+      const read = () => loadCache(asin);
+      const pending = cacheReads(read);
+      cacheReads.promote(read);
+      return pending;
     }
 
     async function refreshSort() {
@@ -1146,55 +1273,69 @@
       if (generation === sortGeneration) applySort();
     }
 
-    function mountSortControl() {
-      const bar = [...document.querySelectorAll('.p13n-intuition-attribute-bar__listContainer')].find(node => node.getClientRects().length);
-      const tabs = document.querySelector('#intent-tabs');
-      const tabAnchor = tabs?.closest('#intent-switcher') || tabs?.closest('.intent-tabs-wrapper') || tabs;
-      const content = document.querySelector('#intent-content-wrapper');
-      const firstGroup = sortGroups().keys().next().value;
-      if (!bar && !tabAnchor && !firstGroup) return;
-      const tag = bar ? 'li' : 'div';
-      if (!sortControl || sortControl.wrapper.localName !== tag) {
-        sortControl?.wrapper.remove();
-        const host = document.createElement('div'); host.id = 'amazon-collected-review-sort'; host.dataset.version = VERSION;
-        host.dataset.inline = String(!!bar);
-        const wrapper = bar ? document.createElement('li') : host;
-        if (bar) { wrapper.className = 'p13n-intuition-attribute-bar__amazonElementPillListItem'; wrapper.append(host); }
-        const root = host.attachShadow({mode: 'open'});
-        root.innerHTML = `<style>
+    function makeSortControl(inline) {
+      const host = document.createElement('div');
+      host.id = 'amazon-collected-review-sort';
+      host.dataset.version = VERSION;
+      host.dataset.inline = String(inline);
+      const wrapper = inline ? document.createElement('li') : host;
+      if (inline) {
+        wrapper.className = 'p13n-intuition-attribute-bar__amazonElementPillListItem';
+        wrapper.append(host);
+      }
+      const root = host.attachShadow({mode: 'open'});
+      root.innerHTML = `<style>
           :host { all: initial; display: inline-flex; align-items: center; vertical-align: middle; }
           :host([data-inline="true"]) { margin-left: 6px; }
           select { box-sizing: border-box; max-width: 100%; min-height: 30px; padding: 4px 8px; border: 1px solid #888c8c;
             border-radius: 8px; color: #0f1111; background: #fff; font: 14px/1.3 system-ui, sans-serif; cursor: pointer; }
           select:focus-visible { outline: 2px solid #007185; outline-offset: 2px; }
-        </style><select aria-label="Sort collected ratings" title="Uncollected products first. Sorts loaded results.">
+        </style><select aria-label="Sort collected ratings" title="Uncollected products first. Sorts using collected results.">
           <option value="amazon">Amazon order</option><option value="score">Collected score: high to low</option>
           <option value="count">Collected reviews: most first</option>
         </select>`;
-        const select = root.querySelector('select'); select.value = sortMode;
-        select.addEventListener('change', () => { sortMode = select.value; refreshSort(); });
-        sortControl = {host, wrapper};
+      const select = root.querySelector('select');
+      select.value = sortMode;
+      select.addEventListener('change', () => {
+        sortMode = select.value;
+        refreshSort();
+      });
+      return wrapper;
+    }
+
+    function mountSortControl() {
+      const bar = [...document.querySelectorAll('.p13n-intuition-attribute-bar__listContainer')].find(node => node.getClientRects().length);
+      const tabs = document.querySelector('#intent-tabs');
+      const tabAnchor = tabs?.closest('#intent-switcher') || tabs?.closest('.intent-tabs-wrapper') || tabs;
+      const content = document.querySelector('#intent-content-wrapper');
+      const firstGroup = !bar && !tabAnchor ? sortGroups().keys().next().value : null;
+      if (!bar && !tabAnchor && !firstGroup) return;
+      const tag = bar ? 'li' : 'div';
+      if (sortControl?.localName !== tag) {
+        sortControl?.remove();
+        sortControl = makeSortControl(!!bar);
       }
       if (bar) {
-        if (sortControl.wrapper.parentElement !== bar) bar.append(sortControl.wrapper);
+        if (sortControl.parentElement !== bar) bar.append(sortControl);
       } else if (content) {
-        if (content.previousElementSibling !== sortControl.wrapper) content.before(sortControl.wrapper);
+        if (content.previousElementSibling !== sortControl) content.before(sortControl);
       } else if (tabAnchor) {
-        if (tabAnchor.nextElementSibling !== sortControl.wrapper) tabAnchor.after(sortControl.wrapper);
-      } else if (firstGroup.previousElementSibling !== sortControl.wrapper) firstGroup.before(sortControl.wrapper);
+        if (tabAnchor.nextElementSibling !== sortControl) tabAnchor.after(sortControl);
+      } else if (firstGroup.previousElementSibling !== sortControl) firstGroup.before(sortControl);
+    }
+
+    function cardSummary(target, savedSummary) {
+      const {cached} = target;
+      // Keep the saved summary while its full snapshot is loading.
+      if (cached === undefined && savedSummary) return {...savedSummary, running: target.running, complete: false};
+      const {mean, count, running, complete} = collectedReviewStats(target, false);
+      const knownEmpty = !count && (complete || !!cached && isComplete(cached.records, cached.expected));
+      return {mean, count, running, complete, knownEmpty};
     }
 
     function renderJob(job) {
       if (job.target) {
-        if (job.target.cached === undefined && job.data) {
-          // Keep the saved summary while its full snapshot is loading.
-          job.data = {...job.data, running: job.target.running, complete: false};
-        } else {
-          const {mean, count, running, complete} = collectedReviewStats(job.target);
-          const cached = job.target.cached;
-          const knownEmpty = !count && (complete || !!cached && isComplete(cached.records, cached.expected));
-          job.data = {mean, count, running, complete, knownEmpty};
-        }
+        job.data = cardSummary(job.target, job.data);
         job.error = job.target.issues[0] || '';
       }
       const data = job.data || {mean: null, count: 0, running: false, complete: false};
@@ -1203,24 +1344,39 @@
         job.sortData = data;
         scheduleSort(1000);
       }
+      const collecting = !!job.controller;
+      const paused = collecting && requests.state?.paused;
+      const disabled = collecting && !paused;
+      const hasResults = !!data.count || data.knownEmpty || data.complete;
+      const firstCollection = !collecting && !job.done && !hasResults;
+      let label = 'Collect reviews';
+      if (paused) label = 'Resume review collection';
+      else if (collecting) label = 'Collecting reviews';
+      else if (job.error) label = 'Retry review collection';
+      else if (hasResults) label = 'Refresh collected reviews';
+      let glyph = '↻';
+      if (firstCollection) glyph = '★';
+      else if (disabled) glyph = '…';
       for (const view of job.views) {
+        const {button, actionIcon} = view;
+        button.disabled = disabled;
+        button.title = label;
+        button.setAttribute('aria-label', label);
+        actionIcon.className = firstCollection ? 'review-bubble' : '';
+        actionIcon.textContent = glyph;
         if (!view.visible) continue;
         const {host, root} = view;
-        host.hidden = false;
+        host.hidden = !(hasResults || collecting || job.done);
         renderReviewAverage(root, data, true);
         const status = root.querySelector('.card-status');
         status.hidden = data.mean !== null;
         if (data.knownEmpty) status.textContent = data.running ? '0 collected reviews · updating' : '0 collected reviews';
-        else if (job.controller) status.textContent = 'Collected rating: loading…';
+        else if (collecting) status.textContent = 'Collected rating: loading…';
         else if (data.complete) status.textContent = 'No dated reviews available';
         else status.textContent = 'Collected rating unavailable';
-        const paused = requests.state?.paused;
         const message = root.querySelector('.card-message');
         message.hidden = !paused && !job.error;
         message.textContent = paused ? requests.state.message : job.error || '';
-        const retry = root.querySelector('.card-retry');
-        retry.hidden = !paused && (!!job.controller || data.complete);
-        retry.textContent = paused ? 'Resume collection' : 'Retry collection';
         root.querySelector('.card-reviews').hidden = message.hidden;
         host.title = job.error || 'Average of collected dated written reviews. Rating-only submissions are not included.';
         host.dataset.count = data.count;
@@ -1242,42 +1398,60 @@
       for (const [key, value] of jobs) if (value === job) jobs.delete(key);
     }
 
-    async function joinFamily(job, family) {
-      const key = family ? `family:${family.parent}` : job.asin;
+    async function joinFamily(job, parent, cached = job.target?.cached) {
+      const key = parent ? `family:${parent}` : job.asin;
       const shared = jobs.get(key);
-      job.family = family?.parent || null;
-      job.target.cacheKey = key;
-      if (!shared || shared === job) { jobs.set(key, job); return true; }
-      if (shared.target) {
-        shared.target.cached = mergeCachedHistory(shared.target.cached, job.target.cached);
-        for (const [id, record] of job.target.records) shared.target.records.set(id, record);
-        shared.target.cacheAliases.add(job.asin);
-        shared.target.requests += job.target.requests;
-      } else if (job.target.cached?.legacyASINs?.length) {
-        const read = () => loadCache(key), pending = cacheReads(read);
-        cacheReads.promote(read);
-        const canonical = await pending;
-        if (canonical) {
-          // A complete fresh scan replaces legacy snapshots, including removed reviews.
-          job.target.cached = shared.data?.complete ? canonical : mergeCachedHistory(canonical, job.target.cached);
-          job.target.expected = [...canonical.expected];
-          saveCache(job.target);
-          if (!shared.data?.complete) {
-            const {mean, total} = sellerCountStats(ratingCounts(job.target.cached.records));
-            shared.data = {mean, count: total, running: false, complete: false};
-          }
+      const target = job.target;
+      if (target) {
+        job.family = parent;
+        target.cacheKey = key;
+      }
+      if (!shared || shared === job) {
+        if (target) jobs.set(key, job);
+        return true;
+      }
+      if (shared.saving) await shared.saving;
+      if (job.redirected || job.target !== target) return false;
+      let canonical;
+      if (!shared.target && (cached?.legacyASINs?.length || cached?.cacheKey === job.asin)) {
+        canonical = await readPriorityCache(key);
+        if (job.redirected || job.target !== target) return false;
+      }
+      const sharedTarget = shared.target;
+      if (sharedTarget) {
+        sharedTarget.cached = mergeCachedHistory(sharedTarget.cached, cached);
+        for (const [id, record] of target?.records || []) sharedTarget.records.set(id, record);
+        sharedTarget.cacheAliases.add(job.asin);
+        sharedTarget.requests += target?.requests || 0;
+      } else if (canonical) {
+        // A complete fresh scan replaces legacy snapshots, including removed reviews.
+        const migration = newReviewState(job.asin);
+        migration.cacheKey = key;
+        migration.cached = shared.data?.complete ? canonical : mergeCachedHistory(canonical, cached);
+        migration.expected = [...canonical.expected];
+        saveCache(migration);
+        if (!shared.data?.complete) {
+          const {mean, total} = sellerCountStats(ratingCounts(migration.cached.records));
+          shared.data = {mean, count: total, running: false, complete: false};
         }
       }
-      if (!shared.target) shared.requests = (shared.requests || 0) + job.target.requests;
-      for (const view of job.views) { view.job = shared; shared.views.add(view); }
-      job.views.clear(); jobs.set(job.asin, shared);
+      if (!sharedTarget) shared.requests = (shared.requests || 0) + (target?.requests || 0);
+      for (const view of job.views) {
+        view.job = shared;
+        shared.views.add(view);
+      }
+      job.views.clear();
+      jobs.set(job.asin, shared);
       job.redirected = true;
-      renderJob(shared); syncJob(shared);
+      if (target && !shared.controller && job.requestedAt > shared.finishedAt) collectCard(shared);
+      else renderJob(shared);
       return false;
     }
 
     async function collectCard(job) {
       const controller = new AbortController(), target = newReviewState(job.asin);
+      job.requestedAt = ++collectionOrder;
+      job.done = false; job.error = '';
       job.controller = controller; job.target = target;
       renderJob(job);
       try {
@@ -1294,18 +1468,22 @@
         controller.signal.throwIfAborted();
         const key = family ? `family:${family.parent}` : job.asin;
         if (family && target.cached?.cacheKey !== key) {
-          const read = () => loadCache(job.asin), pending = cacheReads(read);
-          cacheReads.promote(read);
-          const cached = await pending;
+          const cached = await readPriorityCache(job.asin);
           if (target.cached?.cacheKey?.startsWith('family:') && target.cached.cacheKey !== key) target.cached = cached;
           else target.cached = mergeCachedHistory(target.cached, cached);
         }
         controller.signal.throwIfAborted();
-        if (!await joinFamily(job, family)) return;
+        if (!await joinFamily(job, family?.parent || null)) return;
+        for (const asin of family ? [...family.asins, family.parent] : []) {
+          const sibling = jobs.get(asin);
+          if (!sibling || sibling === job || sibling.target || sibling.done) continue;
+          sibling.cacheChecked = false;
+          if (visible(sibling)) loadJobCache(sibling, true);
+        }
         renderJob(job);
         await collect(target, controller.signal, {runRequest: requests, selectorVariants: new Set(family?.asins || []),
           onUpdate: () => scheduleJobRender(job)});
-        if (isComplete([...target.records.values()], target.expected)) {
+        if (matchesReviewCounts(target.records.counts, target.expected)) {
           target.issues = []; target.cached = null;
         }
       } catch (error) {
@@ -1315,11 +1493,15 @@
         if (!job.redirected) {
           target.running = false;
           job.done = !controller.signal.aborted;
-          await flushCacheSave(target);
+          job.finishedAt = collectionOrder;
+          job.saving = flushCacheSave(target);
+          await job.saving;
+          job.saving = null;
+          job.controller = null;
           renderJob(job);
           scheduleSort();
           job.requests = target.requests;
-          job.target = null; job.controller = null;
+          job.target = null;
           if (!job.views.size && !job.done) forgetJob(job);
           else syncJob(job);
         } else { job.target = null; job.controller = null; }
@@ -1328,8 +1510,8 @@
 
     function syncJob(job) {
       if (!visible(job)) return;
-      if (!job.controller && !job.done) collectCard(job);
-      else renderJob(job);
+      renderJob(job);
+      if (!job.controller && !job.done && !job.cacheChecked) loadJobCache(job, true);
     }
 
     const observer = new IntersectionObserver(entries => {
@@ -1343,22 +1525,108 @@
       for (const job of changed) syncJob(job);
     });
 
+    function positionAction({card, image, action}) {
+      if (!image) return;
+      const picture = image.getBoundingClientRect(), bounds = card.getBoundingClientRect();
+      action.hidden = !picture.width || !picture.height;
+      action.style.left = `${picture.right - bounds.left - card.clientLeft}px`;
+      action.style.top = `${picture.bottom - bounds.top - card.clientTop}px`;
+    }
+
+    const actionSizes = new ResizeObserver(entries => {
+      const changed = new Set(entries.map(({target}) => imageViews.get(target) || views.get(target)));
+      for (const view of changed) if (view) positionAction(view);
+    });
+
+    function unobserveActionImage(image) {
+      if (!image) return;
+      actionSizes.unobserve(image);
+      imageViews.delete(image);
+    }
+
+    function updateActionImage(view) {
+      const image = productCardImage(view.card, view.asin);
+      if (image !== view.image) {
+        unobserveActionImage(view.image);
+        view.image = image;
+        if (image) {
+          imageViews.set(image, view);
+          actionSizes.observe(image);
+        } else {
+          view.action.hidden = true;
+        }
+      }
+      positionAction(view);
+    }
+
     function removeView(view) {
       observer.unobserve(view.card);
+      actionSizes.unobserve(view.card);
+      unobserveActionImage(view.image);
+      view.action.remove();
+      if (view.originalPosition !== null && view.card.style.position === 'relative') view.card.style.position = view.originalPosition;
       view.host.remove(); views.delete(view.card); view.job.views.delete(view);
       syncJob(view.job);
       if (!view.job.views.size && !view.job.controller && !view.job.done) forgetJob(view.job);
+    }
+
+    function makeCardView({card, row, asin}, icon, job) {
+      const host = document.createElement('div'); host.className = 'arh-card-average'; host.hidden = true;
+      host.dataset.version = VERSION; host.dataset.asin = asin;
+      const root = host.attachShadow({mode: 'open'});
+      root.innerHTML = `<style>
+        :host { all: initial; display: block; margin: 4px 0 6px; color: #202a35; font: 12px/1.35 system-ui, sans-serif; }
+        :host([hidden]), [hidden] { display: none !important; } ${REVIEW_AVERAGE_STYLES}
+        .review-average { margin: 0; gap: 3px 6px; } .review-average .review-stars { width: 80px; height: 16px; }
+        .review-average-source { flex-basis: 100%; color: #202a35; font-weight: 700; }
+        .card-status { color: #657282; } .card-message { display: block; color: #8c3b12; margin-top: 3px; }
+        .card-reviews { color: #007185; }
+      </style>${reviewAverageMarkup('arh-card-average-clip')}<span class="card-status"></span>
+        <span class="card-message" role="status" hidden></span>
+        <a class="card-reviews" target="_blank" rel="noopener" hidden>Open reviews</a>`;
+      root.querySelector('.card-reviews').href = `${location.origin}/portal/customer-reviews/${asin}`;
+      const action = document.createElement('div'); action.className = 'arh-card-action'; action.hidden = true;
+      const actionRoot = action.attachShadow({mode: 'open'});
+      actionRoot.innerHTML = `<style>
+        :host { position: absolute; z-index: 2; transform: translate(-100%, -100%); margin: -4px 0 0 -4px; }
+        :host([hidden]) { display: none; }
+        button { --button-background: #fff; display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border-radius: 50%;
+          color: #172d41; background: var(--button-background); border: 1px solid #718494; box-shadow: 0 1px 3px #172d4140;
+          font: 700 17px/1 system-ui, sans-serif; cursor: pointer; }
+        button:hover { --button-background: #edf6ff; }
+        button:focus-visible { outline: 2px solid #005ea8; outline-offset: 2px; }
+        button:disabled { cursor: wait; }
+        .review-bubble { position: relative; display: grid; place-items: center; box-sizing: border-box;
+          width: 17px; height: 13px; margin-top: -2px; border: 1px solid currentColor; border-radius: 4px; font-size: 10px; }
+        .review-bubble::after { content: ''; position: absolute; left: 3px; bottom: -3px; width: 4px; height: 4px;
+          border-right: 1px solid currentColor; border-bottom: 1px solid currentColor;
+          background: var(--button-background); transform: rotate(45deg); }
+      </style><button type="button"><span aria-hidden="true"></span></button>`;
+      const button = actionRoot.querySelector('button'), actionIcon = actionRoot.querySelector('span');
+      const originalPosition = getComputedStyle(card).position === 'static' ? card.style.position : null;
+      if (originalPosition !== null) card.style.position = 'relative';
+      const view = {asin, card, row, icon, host, root, action, button, actionIcon, originalPosition, job, visible: false};
+      button.addEventListener('click', event => {
+        event.preventDefault(); event.stopPropagation();
+        if (view.job.controller) {
+          if (requests.state?.paused) { requests.resume(); renderJob(view.job); }
+        } else collectCard(view.job);
+      });
+      return view;
     }
 
     function scan() {
       scanTimer = null;
       for (const view of views.values()) {
         const found = view.icon.isConnected && productCard(view.icon);
-        if (!view.card.isConnected || !found || found.asin !== view.asin || found.card !== view.card) removeView(view);
-        else {
-          view.row = found.row;
-          if (view.row.nextElementSibling !== view.host) view.row.after(view.host);
+        if (!view.card.isConnected || !found || found.asin !== view.asin || found.card !== view.card) {
+          removeView(view);
+          continue;
         }
+        view.row = found.row;
+        if (view.row.nextElementSibling !== view.host) view.row.after(view.host);
+        if (view.action.parentElement !== view.card) view.card.append(view.action);
+        updateActionImage(view);
       }
       for (const icon of document.querySelectorAll(PRODUCT_DISCOVERY_SELECTOR)) {
         const found = productCard(icon);
@@ -1371,30 +1639,15 @@
             done: false, renderTimer: null};
           jobs.set(asin, job);
         }
-        const host = document.createElement('div'); host.className = 'arh-card-average'; host.hidden = true;
-        host.dataset.version = VERSION; host.dataset.asin = asin;
-        const root = host.attachShadow({mode: 'open'});
-        root.innerHTML = `<style>
-          :host { all: initial; display: block; margin: 4px 0 6px; color: #202a35; font: 12px/1.35 system-ui, sans-serif; }
-          :host([hidden]), [hidden] { display: none !important; } ${REVIEW_AVERAGE_STYLES}
-          .review-average { margin: 0; gap: 3px 6px; } .review-average .review-stars { width: 80px; height: 16px; }
-          .review-average-source { flex-basis: 100%; color: #202a35; font-weight: 700; }
-          .card-status { color: #657282; } .card-message { display: block; color: #8c3b12; margin-top: 3px; }
-          .card-retry { margin: 3px 6px 0 0; cursor: pointer; }
-          .card-reviews { color: #007185; }
-        </style>${reviewAverageMarkup('arh-card-average-clip')}<span class="card-status"></span>
-          <span class="card-message" role="status" hidden></span><button class="card-retry" hidden>Retry collection</button>
-          <a class="card-reviews" target="_blank" rel="noopener" hidden>Open reviews</a>`;
-        root.querySelector('.card-reviews').href = `${location.origin}/portal/customer-reviews/${asin}`;
-        const view = {asin, card, row, icon, host, root, job, visible: false};
-        root.querySelector('.card-retry').addEventListener('click', () => {
-          if (requests.state?.paused) requests.resume();
-          if (view.job.controller) return;
-          view.job.done = false;
-          view.job.error = '';
-          syncJob(view.job);
-        });
-        views.set(card, view); job.views.add(view); row.after(host); observer.observe(card);
+        const view = makeCardView(found, icon, job);
+        views.set(card, view);
+        job.views.add(view);
+        row.after(view.host);
+        card.append(view.action);
+        renderJob(job);
+        updateActionImage(view);
+        actionSizes.observe(card);
+        observer.observe(card);
       }
       mountSortControl();
       if (sortMode !== 'amazon') refreshSort();
@@ -1409,8 +1662,8 @@
           return record.target.closest(PRODUCT_CARD_SELECTOR) || record.target.closest('[role="tablist"]');
         }
         return [...record.addedNodes, ...record.removedNodes].some(node => node.nodeType === 1
-          && !node.matches('.arh-card-average') && (node.matches(PRODUCT_CARD_SELECTOR)
-            || node.matches(PRODUCT_DISCOVERY_SELECTOR) || node.querySelector(PRODUCT_DISCOVERY_SELECTOR)));
+          && !node.matches('.arh-card-average, .arh-card-action') && (node.matches(PRODUCT_CARD_SELECTOR)
+            || node.matches(`${PRODUCT_DISCOVERY_SELECTOR}, img`) || node.querySelector(PRODUCT_DISCOVERY_SELECTOR)));
       });
       if (relevant) scanTimer = setTimeout(scan, 150);
     });
@@ -1449,8 +1702,15 @@
       .legend span::before { content: ''; display: inline-block; width: 16px; height: 3px; background: var(--color); vertical-align: middle; margin-right: 5px; }
       .chart { position: relative; margin: 0 9px; min-height: 160px; } svg { display: block; width: 100%; height: auto; } .empty { padding: 70px 15px; text-align: center; color: #647285; }
       .tooltip { pointer-events: none; position: absolute; left: 68px; top: 14px; padding: 9px 12px; border: 1px solid #cad2dc; border-radius: 7px; background: #fffffff5; box-shadow: 0 3px 10px #0002; font-variant-numeric: tabular-nums; }
-      .tooltip div { display: flex; justify-content: space-between; gap: 25px; } .tooltip b { display: block; margin-bottom: 3px; }
-      svg a:hover rect, svg a:focus rect { stroke: #263442; stroke-width: 1; }
+      .tooltip div { display: grid; grid-template-columns: 2.5em 3.5em 3.5em; gap: 6px; text-align: right; }
+      .tooltip div span:first-child { text-align: left; }
+      .tooltip b { display: block; margin-bottom: 3px; }
+      .tooltip .tooltip-head { color: #657282; font-size: 11px; }
+      .chart-point { cursor: pointer; }
+      .chart-point:hover .point-hit, .chart-point:focus-visible .point-hit { stroke: #263442; stroke-width: 1.2; }
+      .period-reviews { display: flex; align-items: center; gap: 7px 14px; flex-wrap: wrap; margin: 0 20px 8px;
+        padding: 8px 10px; border: 1px solid #d6e0e8; border-radius: 6px; background: #f5f9fc; }
+      .period-reviews button { margin-left: auto; }
       .coverage { margin-top: 6px; } .coverage summary { cursor: pointer; } .coverage table { border-collapse: collapse; margin: 5px 0; } .coverage td, .coverage th { padding: 2px 15px 2px 0; text-align: right; }
       footer { padding: 6px 20px 16px; color: #657282; font-size: 12px; } .warning { color: #a04410; margin-bottom: 5px; } a { color: #17679a; }
       .launcher { border-radius: 22px; padding: 10px 16px; box-shadow: 0 3px 16px #15233230; background: white; }
@@ -1468,12 +1728,13 @@
       </div>
       <div class="legend" aria-label="Rating counts"></div>
       <div class="chart"><div class="empty">Loading review history…</div></div>
-      <footer><div class="warning" hidden></div><span class="detail"></span> Dated written reviews only. Click a bar to open its star rating and date range on Amazon. <a class="reviews-link" target="_blank" rel="noopener">All reviews</a><details class="coverage"><summary>Collection coverage</summary><div class="coverage-body"></div><div class="cache-detail"></div></details></footer>
+      <div class="period-reviews" role="group" aria-label="Reviews for selected period" hidden></div>
+      <footer><div class="warning" hidden></div><span class="detail"></span> Dated written reviews only. Select a point or date to see reviews added in that period. <a class="reviews-link" target="_blank" rel="noopener">All reviews</a><details class="coverage"><summary>Collection coverage</summary><div class="coverage-body"></div><div class="cache-detail"></div></details></footer>
     </section><div class="resize-handle" role="separator" tabindex="0" aria-label="Resize review history" aria-orientation="vertical" aria-controls="review-panel" aria-valuemin="360" aria-valuemax="850" aria-valuenow="850" title="Drag to resize; use Left and Right arrow keys when focused" hidden></div><button class="launcher">Review history</button>`;
 
   const $ = selector => root.querySelector(selector);
-  let state = {records: new Map(), expected: [null, null, null, null, null], issues: [], running: false, started: 0, requests: 0, lists: []};
-  let chartData = null;
+  let state = {...newReviewState(null), running: false, started: 0};
+  let chartData = null, binnedHistory = null;
   const productRequests = retryingRequestPool(MAX_CONCURRENT_REQUESTS, {pauseOnChallenge: true, onChange: scheduleRender});
 
   function svgElement(name, attributes = {}, text = '') {
@@ -1484,7 +1745,8 @@
   }
 
   function render() {
-    const {records, counts, mean, complete, checked, added} = collectedReviewStats(state);
+    const visible = !$('.panel').hidden;
+    const {records, counts, mean, count, complete, checked, added} = collectedReviewStats(state, visible);
     const known = state.expected.every(n => n !== null);
     const total = known ? state.expected.reduce((a, b) => a + b, 0) : null;
     const seconds = (((state.finished || performance.now()) - state.started) / 1000).toFixed(1);
@@ -1495,26 +1757,30 @@
       else phase = state.cached ? 'Updating' : 'Collecting';
     } else if (complete) phase = 'Complete';
     const progress = state.cached ? `${checked} checked · +${added} new` : '';
-    $('.status').textContent = `${phase}: ${records.length}${total !== null ? ` / ${total}` : ''} dated reviews${state.running ? '' : ` · ${seconds}s`}${progress ? ` · ${progress}` : ''}`;
+    $('.status').textContent = `${phase}: ${count}${total !== null ? ` / ${total}` : ''} dated reviews${state.running ? '' : ` · ${seconds}s`}${progress ? ` · ${progress}` : ''}`;
     $('.refresh').textContent = state.running ? 'Stop' : 'Refresh';
     $('.resume').hidden = !productRequests.state.paused;
-    $('.export').disabled = !records.length;
-    $('.launcher').textContent = `Review history · ${records.length}${complete ? ' ✓' : ''}`;
-    $('.launcher').classList.toggle('ready', complete || (records.length > 0 && (!state.running || !!state.cached)));
-    reviewAverageData = {asin: state.asin, mean, count: records.length, running: state.running, complete,
+    $('.export').disabled = !count;
+    $('.launcher').textContent = `Review history · ${count}${complete ? ' ✓' : ''}`;
+    $('.launcher').classList.toggle('ready', complete || (count > 0 && (!state.running || !!state.cached)));
+    reviewAverageData = {asin: state.asin, mean, count, running: state.running, complete,
       progress: state.running && state.cached ? `rechecking · ${progress}` : ''};
     renderReviewAverage(root, reviewAverageData);
     updateInlineReviewAverage(currentASIN);
-    if ($('.panel').hidden) return;
+    if (!visible) return;
     $('.warning').hidden = !productRequests.state.paused && (state.running || complete);
     $('.warning').textContent = productRequests.state.paused ? productRequests.state.message
       : state.issues[0] || 'Amazon has not exposed every advertised review. The plot shows the records collected so far.';
-    renderCacheNote(checked, records.length);
-    const {grouping, bins} = binReviews(records, $('.group').value);
-    $('.detail').textContent = `${GROUP_LABELS[grouping]} counts. `;
+    renderCacheNote(checked, count);
+    const requested = $('.group').value;
+    if (binnedHistory?.records !== records || binnedHistory.requested !== requested) {
+      binnedHistory = {records, requested, ...binReviews(records, requested)};
+    }
+    const {grouping, bins} = binnedHistory;
+    $('.detail').textContent = `${GROUP_LABELS[grouping]} periods. `;
     renderLegend(counts);
     renderCoverage(counts);
-    renderChart(bins, grouping, {complete, collected: records.length, total});
+    renderChart(bins, grouping, {complete, collected: count, total});
   }
 
   function renderCacheNote(checked, shown) {
@@ -1529,7 +1795,7 @@
   }
 
   function renderLegend(counts) {
-    $('.legend').replaceChildren(...COLORS.map((color, i) => {
+    $('.legend').replaceChildren(...CHART_COLORS.map((color, i) => {
       const item = document.createElement('span');
       item.style.setProperty('--color', color);
       item.textContent = `${i + 1}★ (${counts[i]})`;
@@ -1539,7 +1805,7 @@
 
   function renderCoverage(counts) {
     const coverage = document.createElement('table');
-    const freshCounts = ratingCounts([...state.records.values()]);
+    const freshCounts = state.records.counts;
     coverage.innerHTML = `<thead><tr><th>Stars</th><th>Shown</th>${state.cached ? '<th>Checked now</th>' : ''}<th>Advertised</th></tr></thead>`;
     for (let i = 0; i < 5; i++) {
       const row = coverage.insertRow();
@@ -1575,77 +1841,182 @@
     return ticks;
   }
 
+  function renderPeriodTooltip(tooltip, bin, grouping) {
+    const title = document.createElement('b');
+    title.textContent = bucketLabel(bin.date, grouping);
+    const rows = [['Rating', 'Total', 'Added'], ...bin.totals.map((total, star) => [
+      `${star + 1}★`, total.toLocaleString(), `+${bin.counts[star].toLocaleString()}`
+    ])];
+    tooltip.replaceChildren(title, ...rows.map((values, i) => {
+      const row = document.createElement('div');
+      if (i === 0) row.className = 'tooltip-head';
+      else row.style.color = CHART_COLORS[i - 1];
+      row.append(...values.map(text => {
+        const cell = document.createElement('span');
+        cell.textContent = text;
+        return cell;
+      }));
+      return row;
+    }));
+  }
+
   function renderChart(bins, grouping, coverage) {
-    chartData = {bins, grouping, coverage};
     if ($('.panel').hidden) return;
     const {complete, collected, total} = coverage;
-    const chart = $('.chart');
-    if (!chart.clientWidth) return;
+    const chart = $('.chart'), selection = $('.period-reviews'), asin = currentASIN;
+    const width = chart.clientWidth, log = $('.scale').value === 'log';
+    if (chartData?.bins === bins && chartData.asin === asin && chartData.width === width && chartData.log === log
+      && chartData.coverage.complete === complete && chartData.coverage.total === total) return;
+    chartData = {bins, grouping, coverage, asin, width, log};
+    if (!width) return;
     chart.replaceChildren();
+    if (!selection.hidden && (!bins.length || selection.dataset.asin !== asin || selection.dataset.grouping !== grouping)) {
+      clearPeriodSelection(selection);
+    }
     if (!bins.length) {
       const empty = document.createElement('div'); empty.className = 'empty';
       empty.textContent = state.running ? 'Loading review history…' : 'No dated reviews collected.';
       chart.append(empty); return;
     }
-    const W = Math.round(chart.clientWidth), H = 320, left = 58, right = 20, top = 20, bottom = 55;
-    const maxCount = Math.max(1, ...bins.flatMap(b => b.counts));
-    const log = $('.scale').value === 'log';
-    const transform = n => log ? Math.log10(1 + n) : n;
+    const height = 320;
+    const left = 58, right = width - 20, top = 20, bottom = height - 55;
+    const plotWidth = right - left, plotHeight = bottom - top;
+    const maxCount = Math.max(1, ...bins.at(-1).totals);
+    const transform = log ? Math.log1p : n => n;
     const yMax = transform(maxCount) * 1.12;
-    const step = (W - left - right) / bins.length;
+    const step = plotWidth / bins.length;
     const x = i => left + step * (i + .5);
-    const y = n => H - bottom - transform(n) / yMax * (H - top - bottom);
-    const svg = svgElement('svg', {viewBox: `0 0 ${W} ${H}`, role: 'group', 'aria-label': `${grouping} grouped bars for one through five star reviews; ${log ? 'logarithmic, one plus count' : 'linear'} count axis`});
-    svg.append(svgElement('title', {}, 'Review counts over time'), svgElement('desc', {}, `${collected} dated reviews. Five colored bars per date bucket, one per star rating. Empty date buckets have zero reviews.`));
-    const candidates = countTicks(maxCount, log);
+    const y = n => bottom - transform(n) / yMax * plotHeight;
+    const svg = svgElement('svg', {viewBox: `0 0 ${width} ${height}`, role: 'group', 'aria-label': `Cumulative review counts by star rating through each ${grouping} on a ${log ? 'logarithmic' : 'linear'} axis`});
+    svg.append(svgElement('title', {}, 'Cumulative reviews over time'), svgElement('desc', {}, `${collected} dated reviews. Each line shows a running total for one star rating. Select a point to see reviews added in its period.`));
+    svg.append(svgElement('rect', {x: left, y: top, width: plotWidth, height: plotHeight, fill: 'transparent'}));
+    const candidates = [...countTicks(maxCount, log), maxCount];
     let lastTick = Infinity;
     for (const tick of [...new Set(candidates)].filter(n => n <= maxCount)) {
-      if (lastTick - y(tick) < 17) continue;
-      lastTick = y(tick);
-      svg.append(svgElement('line', {x1: left, x2: W - right, y1: y(tick), y2: y(tick), stroke: '#e6ebf0'}));
-      svg.append(svgElement('text', {x: left - 9, y: y(tick) + 4, 'text-anchor': 'end', fill: '#657282', 'font-size': 12}, String(tick)));
+      const tickY = y(tick);
+      if (lastTick - tickY < 17) continue;
+      lastTick = tickY;
+      svg.append(svgElement('line', {x1: left, x2: right, y1: tickY, y2: tickY, stroke: '#e6ebf0'}));
+      svg.append(svgElement('text', {class: 'count-tick', x: left - 9, y: tickY + 4, 'text-anchor': 'end', fill: '#657282', 'font-size': 12}, tick.toLocaleString()));
     }
-    const labelCount = Math.min(7, bins.length, Math.max(2, Math.floor((W - left - right) / 100)));
-    const labelIndices = new Set(Array.from({length: labelCount}, (_, i) => Math.round(i * (bins.length - 1) / Math.max(1, labelCount - 1))));
-    for (const i of labelIndices) {
+    const labelCount = Math.min(7, bins.length, Math.max(2, Math.floor(plotWidth / 100)));
+    const labelIntervals = Math.max(1, labelCount - 1);
+    for (let label = 0; label < labelCount; label++) {
+      const i = Math.round(label * (bins.length - 1) / labelIntervals);
       const date = bins[i].date;
-      svg.append(svgElement('text', {x: x(i), y: H - bottom + 22, 'text-anchor': i === bins.length - 1 && bins.length > 1 ? 'end' : 'middle', fill: '#657282', 'font-size': 12}, grouping === 'month' ? date.slice(0, 7) : date));
+      svg.append(svgElement('text', {x: x(i), y: bottom + 22, 'text-anchor': i === bins.length - 1 && bins.length > 1 ? 'end' : 'middle', fill: '#657282', 'font-size': 12}, grouping === 'month' ? date.slice(0, 7) : date));
     }
-    svg.append(svgElement('text', {x: left, y: 12, fill: '#657282', 'font-size': 11}, 'Review count'));
-    svg.append(svgElement('text', {x: W / 2, y: H - 8, 'text-anchor': 'middle', fill: '#657282', 'font-size': 12}, 'Review date'));
-    const bars = barLayout(step);
-    for (let i = 0; i < bins.length; i++) {
-      const bin = bins[i], range = bucketRange(bin.date, grouping);
-      for (let star = 0; star < 5; star++) {
-        const count = bin.counts[star];
-        if (!count) continue;
-        const url = new URL(reviewURL(currentASIN, star + 1));
-        url.hash = new URLSearchParams({arh: JSON.stringify({...range, stars: star + 1, ids: bin.ids[star], complete, collected, total})}).toString();
-        const link = svgElement('a', {href: url.href, target: '_blank', rel: 'noopener', tabindex: '0', 'aria-label': `${count} ${star + 1}-star reviews, ${range.from} through ${range.to}`});
-        link.append(svgElement('title', {}, `${star + 1}★ · ${count} reviews · ${range.from} to ${range.to} — open on Amazon`));
-        link.append(svgElement('rect', {x: x(i) + bars[star].offset, y: y(count), width: bars[star].width,
-          height: Math.max(1, H - bottom - y(count)), fill: COLORS[star], 'data-stars': star + 1, 'data-count': count}));
-        svg.append(link);
+    svg.append(svgElement('text', {x: left, y: 12, fill: '#657282', 'font-size': 11}, 'Cumulative reviews'));
+    svg.append(svgElement('text', {x: width / 2, y: height - 8, 'text-anchor': 'middle', fill: '#657282', 'font-size': 12}, 'Review period'));
+    for (const [star, color] of CHART_COLORS.entries()) {
+      const points = [`${left},${y(0)}`];
+      let previous = 0;
+      for (let i = 0; i < bins.length; i++) {
+        const total = bins[i].totals[star];
+        if (total === previous) continue;
+        points.push(`${x(i)},${y(previous)}`, `${x(i)},${y(total)}`);
+        previous = total;
+      }
+      points.push(`${right},${y(previous)}`);
+      svg.append(svgElement('polyline', {class: 'rating-line', points: points.join(' '), fill: 'none', stroke: color,
+        'stroke-width': 1.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'pointer-events': 'none', 'aria-hidden': 'true'}));
+    }
+
+    function reviewHref(bin, range, star) {
+      const url = new URL(reviewURL(asin, star + 1));
+      url.hash = new URLSearchParams({arh: JSON.stringify({...range, stars: star + 1, ids: bin.ids[star], complete, collected, total})}).toString();
+      return url.href;
+    }
+
+    function showPeriod(bin, stars, trigger) {
+      const range = bucketRange(bin.date, grouping), title = document.createElement('strong');
+      title.textContent = bucketLabel(bin.date, grouping);
+      const links = stars.map(star => {
+        const count = bin.counts[star], link = document.createElement('a');
+        link.href = reviewHref(bin, range, star); link.target = '_blank'; link.rel = 'noopener';
+        link.textContent = `${star + 1}★ · ${count.toLocaleString()} ${count === 1 ? 'review' : 'reviews'}`;
+        link.style.color = CHART_COLORS[star];
+        return link;
+      });
+      const close = document.createElement('button');
+      close.type = 'button'; close.textContent = 'Close';
+      close.addEventListener('click', () => {
+        clearPeriodSelection(selection);
+        (trigger?.isConnected ? trigger : $('.group')).focus();
+      });
+      selection.replaceChildren(title, ...(links.length ? links : ['No reviews added']), close);
+      selection.dataset.asin = asin; selection.dataset.grouping = grouping;
+      selection.hidden = false;
+      (links[0] || close).focus();
+    }
+
+    for (const [index, bin] of bins.entries()) {
+      const range = bucketRange(bin.date, grouping);
+      const center = x(index);
+      for (const [total, stars] of reviewPointGroups(bin)) {
+        const [star] = stars, shared = stars.length > 1;
+        const ratings = stars.map(index => `${index + 1}★`).join(', ');
+        const added = bin.counts[star];
+        const summary = shared ? ' each' : ` · +${added.toLocaleString()} this period`;
+        const label = `${ratings} · ${total.toLocaleString()} total${summary} · ${bucketLabel(bin.date, grouping)}`;
+        const attrs = {class: 'chart-point', tabindex: '0', 'aria-label': label};
+        let point;
+        if (shared) {
+          point = svgElement('g', {...attrs, role: 'button'});
+          const select = () => showPeriod(bin, stars, point);
+          point.addEventListener('click', select);
+          point.addEventListener('keydown', event => {
+            if (event.key !== 'Enter' && event.key !== ' ') return;
+            event.preventDefault();
+            select();
+          });
+        } else {
+          point = svgElement('a', {...attrs, href: reviewHref(bin, range, star), target: '_blank', rel: 'noopener'});
+        }
+        const pointY = y(total);
+        point.append(svgElement('title', {}, label));
+        point.append(svgElement('circle', {cx: center, cy: pointY, r: shared ? 3.8 : 3,
+          fill: shared ? '#fff' : CHART_COLORS[star], stroke: shared ? '#263442' : '#fff', 'stroke-width': shared ? 1.5 : .8}));
+        point.append(svgElement('ellipse', {class: 'point-hit', cx: center, cy: pointY, rx: Math.min(8, step / 2), ry: 8, fill: 'transparent'}));
+        svg.append(point);
       }
     }
-    const crosshair = svgElement('line', {y1: top, y2: H - bottom, stroke: '#8392a3', 'stroke-dasharray': '3 3', visibility: 'hidden'});
+    const crosshair = svgElement('line', {y1: top, y2: bottom, stroke: '#8392a3', 'stroke-dasharray': '3 3', visibility: 'hidden', 'pointer-events': 'none'});
     svg.append(crosshair);
     const tooltip = document.createElement('div'); tooltip.className = 'tooltip'; tooltip.hidden = true;
-    svg.addEventListener('pointermove', event => {
-      const box = svg.getBoundingClientRect(), px = (event.clientX - box.left) / box.width * W;
-      if (px < left || px > W - right) { tooltip.hidden = true; crosshair.setAttribute('visibility', 'hidden'); return; }
-      const index = Math.max(0, Math.min(bins.length - 1, Math.floor((px - left) / step)));
-      const bin = bins[index], title = document.createElement('b');
-      title.textContent = bucketLabel(bin.date, grouping);
-      tooltip.replaceChildren(title, ...bin.counts.map((count, i) => {
-        const line = document.createElement('div'), value = document.createElement('span'); line.style.color = COLORS[i];
-        line.textContent = `${i + 1}★`; value.textContent = String(count); line.append(value); return line;
-      }));
-      tooltip.hidden = false;
-      tooltip.style.left = px > W / 2 ? '68px' : 'auto'; tooltip.style.right = px > W / 2 ? 'auto' : '25px';
-      crosshair.setAttribute('x1', x(index)); crosshair.setAttribute('x2', x(index)); crosshair.setAttribute('visibility', 'visible');
+    const dateIndex = px => Math.max(0, Math.min(bins.length - 1, Math.floor((px - left) / step)));
+    const hitPosition = event => {
+      const box = svg.getBoundingClientRect();
+      const px = (event.clientX - box.left) / box.width * width;
+      const py = (event.clientY - box.top) / box.height * height;
+      return px >= left && px <= right && py >= top && py <= bottom ? px : null;
+    };
+    svg.addEventListener('click', event => {
+      if (event.target.closest('.chart-point')) return;
+      const px = hitPosition(event);
+      if (px === null) return;
+      const bin = bins[dateIndex(px)];
+      showPeriod(bin, bin.counts.flatMap((count, star) => count ? [star] : []));
     });
-    svg.addEventListener('pointerleave', () => { tooltip.hidden = true; crosshair.setAttribute('visibility', 'hidden'); });
+    let hoveredIndex = -1;
+    function hideTooltip() { tooltip.hidden = true; crosshair.setAttribute('visibility', 'hidden'); }
+    svg.addEventListener('pointermove', event => {
+      const px = hitPosition(event);
+      if (px === null) { hideTooltip(); return; }
+      const index = dateIndex(px);
+      if (index !== hoveredIndex) {
+        hoveredIndex = index;
+        renderPeriodTooltip(tooltip, bins[index], grouping);
+        const onRight = px > width / 2;
+        tooltip.style.left = onRight ? '68px' : 'auto';
+        tooltip.style.right = onRight ? 'auto' : '25px';
+        crosshair.setAttribute('x1', x(index));
+        crosshair.setAttribute('x2', x(index));
+      }
+      tooltip.hidden = false;
+      crosshair.setAttribute('visibility', 'visible');
+    });
+    svg.addEventListener('pointerleave', hideTooltip);
     chart.append(svg, tooltip);
   }
 
@@ -1679,7 +2050,8 @@
   }
 
   function reviewClient(signal, onRequest = () => {}, runRequest = task => task()) {
-    const parseHTML = html => new DOMParser().parseFromString(html, 'text/html');
+    const parser = new DOMParser();
+    const parseHTML = html => parser.parseFromString(html, 'text/html');
     let sequence = 0;
     const request = (url, options = {}, decode = text => text) => runRequest(async () => {
       if (signal.aborted) throw signal.reason;
@@ -1733,29 +2105,45 @@
   }
 
   async function collect(target, signal, {onUpdate = scheduleRender, runRequest, selectorVariants = new Set()} = {}) {
-    const {asin} = target, queue = [], scheduled = new Set();
-    const saved = target.cached?.scan;
-    const resuming = validReviewScan(saved) && Date.now() - saved.updated < DAY
-      && (saved.asin === asin || target.cacheKey?.startsWith('family:'));
-    const scan = resuming ? JSON.parse(JSON.stringify(saved)) : {asin, updated: Date.now(), checked: [], jobs: []};
-    const checked = new Set(scan.checked);
-    const previousRecords = resuming ? target.cached.records.filter(record => checked.has(record.id)) : [];
-    const activeLists = new Map();
-    if (resuming) target.expected = [...target.cached.expected];
+    const {asin, records} = target;
+    const savedScan = target.cached?.scan;
+    const resuming = validReviewScan(savedScan) && Date.now() - savedScan.updated < DAY
+      && (savedScan.asin === asin || target.cacheKey?.startsWith('family:'));
+    const scan = resuming ? JSON.parse(JSON.stringify(savedScan)) : {asin, updated: Date.now(), checked: [], jobs: []};
+    const previouslyChecked = new Map(), checkedCounts = [0, 0, 0, 0, 0];
+    if (resuming) {
+      const checked = new Set(scan.checked);
+      for (const {id, stars} of target.cached.records) {
+        if (!checked.has(id) || records.has(id)) continue;
+        previouslyChecked.set(id, stars);
+        checkedCounts[stars - 1]++;
+      }
+      records.onInsert = id => {
+        const stars = previouslyChecked.get(id);
+        if (!stars) return;
+        previouslyChecked.delete(id);
+        checkedCounts[stars - 1]--;
+      };
+      target.expected = [...target.cached.expected];
+    }
     target.scan = scan;
     target.resumed = resuming;
+
+    const activeLists = new Map();
+    function rememberListProgress(job, {seen, signatures}) {
+      job.seen = [...seen];
+      job.signatures = [...signatures];
+    }
     function prepareCache() {
-      scan.checked = [...new Set([...previousRecords.map(record => record.id), ...target.records.keys()])];
-      for (const [job, {seen, signatures}] of activeLists) {
-        job.seen = [...seen];
-        job.signatures = [...signatures];
-      }
+      scan.checked = [...previouslyChecked.keys(), ...records.keys()];
+      for (const [job, progress] of activeLists) rememberListProgress(job, progress);
     }
     target.prepareCache = prepareCache;
+
     const client = reviewClient(signal, () => target.requests++, runRequest);
     const isUnfiltered = job => job.reviewer === 'all_reviews' && job.media === 'all_contents';
     const isPrimaryList = job => job.sort === 'recent' && !job.variant && isUnfiltered(job);
-    const headOnlyJobs = new Set();
+    const queue = [], scheduled = new Set(), headOnlyJobs = new Set();
     const jobKey = job => [job.stars, job.sort, job.variant, job.reviewer, job.media].join('|');
     for (const job of scan.jobs) {
       if (isPrimaryList(job) && job.done) {
@@ -1777,16 +2165,17 @@
       scan.jobs.push(job);
       queue.push(job);
     }
-    for (let stars = 5; stars >= 1; stars--) enqueue({stars});
-    const countForStar = stars => {
-      let count = 0;
-      for (const record of target.records.values()) if (record.stars === stars) count++;
-      for (const record of previousRecords) {
-        if (record.stars === stars && !target.records.has(record.id)) count++;
-      }
-      return count;
+    const primaryOrder = [1, 5, 2, 4, 3];
+    for (const stars of primaryOrder) enqueue({stars});
+    if (resuming) {
+      // Older checkpoints may have stored the primary lists in a different order.
+      const priority = job => isPrimaryList(job) ? primaryOrder.indexOf(job.stars) : primaryOrder.length;
+      queue.sort((a, b) => priority(a) - priority(b));
+    }
+    const finishedStar = stars => {
+      const index = stars - 1, count = target.expected[index];
+      return count !== null && records.counts[index] + checkedCounts[index] >= count;
     };
-    const finishedStar = stars => target.expected[stars - 1] !== null && countForStar(stars) >= target.expected[stars - 1];
     function checkpoint() {
       scan.updated = Date.now();
       scheduleCacheSave(target);
@@ -1815,8 +2204,9 @@
       const detail = {asin: new URL(url).pathname.match(/\/([A-Z0-9]{10})(?:\/|$)/i)?.[1], stars: job.stars,
         sort: job.sort, variant: !!job.variant, reviewer: job.reviewer, media: job.media, expected: job.expected, found: job.seen.length, pages: 0};
       target.lists.push(detail);
-      const seen = new Set(job.seen), variants = new Set(), signatures = new Set(job.signatures);
-      activeLists.set(job, {seen, signatures});
+      const seen = new Set(job.seen), signatures = new Set(job.signatures), variants = new Set();
+      const progress = {seen, signatures};
+      activeLists.set(job, progress);
       function readPage(doc) {
         detail.pages++;
         const parsed = readReviews(doc);
@@ -1829,13 +2219,21 @@
         for (const record of parsed.records) {
           if (record.stars !== job.stars) continue;
           seen.add(record.id);
-          target.records.set(record.id, record);
+          records.set(record.id, record);
         }
         detail.found = seen.size;
+        if (job.variant || !isUnfiltered(job) || finishedStar(job.stars)) return;
         for (const a of doc.querySelectorAll('[data-hook="format-strip"][href]')) {
           const link = new URL(a.getAttribute('href'), location.origin);
           if (link.origin === location.origin && /^\/(?:portal\/customer-reviews|product-reviews)\/[A-Z0-9]{10}(?:\/|$)/i.test(link.pathname)) variants.add(link.href);
         }
+      }
+      function pageStopReason(paging) {
+        if (finishedStar(job.stars)) return 'star-count-reached';
+        if (headOnlyJobs.has(job)) return 'head-refreshed';
+        if (!paging) return 'no-next-page';
+        if (detail.expected !== null && seen.size >= detail.expected) return 'list-count-reached';
+        return null;
       }
       let failed = false;
       try {
@@ -1850,10 +2248,11 @@
           detail.lastResponse = doc.arhStreamSummary;
           detail.nextPage = paging?.pageNumber || null;
           onUpdate();
-          if (finishedStar(job.stars)) { detail.stopReason = 'star-count-reached'; break; }
-          if (headOnlyJobs.has(job)) { detail.stopReason = 'head-refreshed'; break; }
-          if (!paging) { detail.stopReason = 'no-next-page'; break; }
-          if (detail.expected !== null && seen.size >= detail.expected) { detail.stopReason = 'list-count-reached'; break; }
+          const stopReason = pageStopReason(paging);
+          if (stopReason) {
+            detail.stopReason = stopReason;
+            break;
+          }
           const signature = JSON.stringify(paging);
           if (!resumingCursor && signatures.has(signature)) { detail.stopReason = 'repeated-cursor'; break; }
           signatures.add(signature);
@@ -1870,8 +2269,7 @@
         if (!signal.aborted) detail.error = error.message;
         throw error;
       } finally {
-        job.seen = [...seen];
-        job.signatures = [...signatures];
+        rememberListProgress(job, progress);
         activeLists.delete(job);
         detail.pageSize = PAGE_SIZE;
         detail.limited = detail.expected !== null && seen.size < detail.expected;
@@ -1883,19 +2281,24 @@
 
     await new Promise(resolve => {
       let active = 0;
-      const pump = () => {
+      function pump() {
         if (signal.aborted) queue.length = 0;
         while (active < MAX_CONCURRENT_REQUESTS && queue.length) {
-          const job = queue.shift(); active++;
+          const job = queue.shift();
+          active++;
           runJob(job).catch(error => {
             if (!signal.aborted && !target.issues.includes(error.message)) target.issues.push(error.message);
-          }).finally(() => { active--; pump(); });
+          }).finally(() => {
+            active--;
+            pump();
+          });
         }
         if (!active && !queue.length) resolve();
-      };
+      }
       pump();
     });
     prepareCache();
+    records.onInsert = null;
     target.prepareCache = null;
     target.scan = scan.jobs.some(job => !job.done) ? scan : null;
     scheduleCacheSave(target);
@@ -1959,45 +2362,64 @@
     const anchor = nativeList || document.querySelector('#filter-info-section');
     if (anchor) anchor.before(banner); else document.body.prepend(banner);
     if (!nativeList) banner.after(list);
-    const queue = [];
-    function takeCards(doc) {
+    const reviewList = document.createElement('ul');
+    reviewList.className = 'a-unordered-list a-nostyle a-vertical';
+    function collectMatchingCards(doc) {
       for (const dateNode of doc.querySelectorAll('[data-hook="review-date"]')) {
         const inner = dateNode.closest(REVIEW_SELECTOR), card = inner?.closest('[data-hook="review"]') || inner;
-        if (!inner || !card) continue;
+        if (!card) continue;
         const record = readReviews(card).records[0];
-        if (!record || !ids.has(record.id) || record.stars !== selection.stars || record.date < selection.from || record.date > selection.to) continue;
+        if (!record || !ids.has(record.id) || found.has(record.id) || record.stars !== selection.stars
+          || record.date < selection.from || record.date > selection.to) continue;
         found.set(record.id, {record, card: cloneReviewCard(card, record)});
       }
     }
-    takeCards(document);
-    list.replaceChildren();
+    collectMatchingCards(document);
+    list.replaceChildren(reviewList);
     for (const button of document.querySelectorAll('[data-hook="show-more-button"], .a-pagination')) button.hidden = true;
     // Keep Amazon's original filters visible, but avoid replacing this exact selection.
     for (const select of document.querySelectorAll('#sort-order-dropdown, #star-count-dropdown, #reviewer-type-dropdown, #format-type-dropdown, #media-type-dropdown')) select.disabled = true;
-    function update() {
-      const rows = [...found.values()].sort((a, b) => b.record.date.localeCompare(a.record.date));
-      const ul = document.createElement('ul'); ul.className = 'a-unordered-list a-nostyle a-vertical';
-      ul.append(...rows.map(row => row.card)); list.replaceChildren(ul);
-      const originalCount = document.querySelector('#filter-info-section');
+    const originalCount = document.querySelector('#filter-info-section');
+    let renderTimer = null, renderedCount = -1;
+    function renderReviews() {
+      renderTimer = null;
+      if (renderedCount !== found.size) {
+        const rows = [...found.values()].sort((a, b) => b.record.date.localeCompare(a.record.date));
+        let nextCard = null;
+        for (let i = rows.length - 1; i >= 0; i--) {
+          const {card} = rows[i];
+          if (card.parentNode !== reviewList || card.nextSibling !== nextCard) reviewList.insertBefore(card, nextCard);
+          nextCard = card;
+        }
+        renderedCount = found.size;
+      }
       if (originalCount) originalCount.textContent = `${found.size} of ${ids.size} selected reviews loaded`;
       let message = `${found.size} / ${ids.size} selected reviews loaded. Date range applied by the userscript.`;
       if (!selection.complete) message += ` Source chart was partial (${selection.collected} of ${selection.total ?? '?'} reviews collected).`;
       if (errors.length) message += ` ${errors.length} reviews could not be loaded; direct links are listed below.`;
       status.textContent = message;
     }
-    update();
-    for (const id of ids) if (!found.has(id)) queue.push(id);
-    await Promise.all(Array.from({length: Math.min(MAX_CONCURRENT_REQUESTS, queue.length)}, async () => {
-      while (queue.length && !controller.signal.aborted) {
-        const id = queue.shift();
+    renderReviews();
+
+    const missingIDs = [];
+    for (const id of ids) if (!found.has(id)) missingIDs.push(id);
+    let nextReview = 0;
+    async function loadMissingReviews() {
+      while (nextReview < missingIDs.length && !controller.signal.aborted) {
+        const id = missingIDs[nextReview++];
         try {
           const doc = client.parseHTML(await client.request(directReviewURL(id)));
-          checkResponse(doc); takeCards(doc);
+          checkResponse(doc);
+          collectMatchingCards(doc);
           if (!found.has(id)) errors.push(id);
         } catch { if (!controller.signal.aborted) errors.push(id); }
-        update();
+        if (renderTimer === null) renderTimer = setTimeout(renderReviews, 100);
       }
-    }));
+    }
+    const workers = Math.min(MAX_CONCURRENT_REQUESTS, missingIDs.length);
+    await Promise.all(Array.from({length: workers}, loadMissingReviews));
+    clearTimeout(renderTimer);
+    renderReviews();
     stop.hidden = true;
     if (controller.signal.aborted) status.append(' Loading stopped.');
     if (errors.length) {
@@ -2037,10 +2459,10 @@
     try { await collect(target, controller.signal, {selectorVariants, runRequest: productRequests}); }
     catch (error) { if (activeController === controller && error.name !== 'AbortError') target.issues.push(error.message); }
     if (activeController !== controller) return;
-    const fresh = [...target.records.values()];
+    const counts = target.records.counts;
     if (controller.signal.aborted) target.issues.push('Collection stopped before it finished.');
-    if (!controller.signal.aborted && isComplete(fresh, target.expected)) target.issues = [];
-    if (isComplete(fresh, target.expected, target.issues)) target.cached = null;
+    if (!controller.signal.aborted && matchesReviewCounts(counts, target.expected)) target.issues = [];
+    if (matchesReviewCounts(counts, target.expected, target.issues)) target.cached = null;
     flushCacheSave(target);
     target.running = false;
     target.finished = performance.now();
@@ -2056,8 +2478,15 @@
     $('.launcher').hidden = !minimized;
     if (minimized) {
       chartData = null;
+      binnedHistory = null;
       $('.chart').replaceChildren();
+      clearPeriodSelection($('.period-reviews'));
     } else render();
+  }
+
+  function clearPeriodSelection(selection) {
+    selection.hidden = true;
+    selection.replaceChildren();
   }
 
   function panelWidthBounds() {
@@ -2117,11 +2546,10 @@
   $('.refresh').addEventListener('click', () => { if (state.running) activeController.abort(); else start(currentASIN); });
   $('.resume').addEventListener('click', () => productRequests.resume());
   $('.export').addEventListener('click', () => {
-    const fresh = [...state.records.values()];
-    const rows = mergeReviews(state.cached?.records || [], fresh).sort((a, b) => a.date.localeCompare(b.date) || a.stars - b.stars);
+    const rows = collectedReviewStats(state).records.toSorted((a, b) => a.date.localeCompare(b.date) || a.stars - b.stars);
     const blob = new Blob(['date,stars\r\n' + rows.map(r => `${r.date},${r.stars}`).join('\r\n') + '\r\n'], {type: 'text/csv;charset=utf-8'});
     const url = URL.createObjectURL(blob), a = document.createElement('a');
-    a.href = url; a.download = `amazon-${currentASIN}-dated-ratings${!state.running && isComplete(fresh, state.expected, state.issues) ? '' : '-partial'}.csv`;
+    a.href = url; a.download = `amazon-${currentASIN}-dated-ratings${!state.running && matchesReviewCounts(state.records.counts, state.expected, state.issues) ? '' : '-partial'}.csv`;
     a.click(); setTimeout(() => URL.revokeObjectURL(url), 10000);
   });
 
@@ -2130,7 +2558,8 @@
     for (const controller of sellerControllers.values()) if (controller.running) controller.render();
   }});
   let mainSellerView = null, sellerProduct = null, buyboxSeller = null;
-  let sellerFilterApplied = false, sellerObservedTable = null, sellerObserver = null;
+  let sellerFilterPending = false, sellerObservedTable = null, sellerObserver = null;
+  let sellerRowsRollover = Infinity;
 
   function sellerURL(id, stars = null, filtered = false) {
     const url = new URL('/sp', location.origin);
@@ -2191,7 +2620,12 @@
     const host = document.createElement('div');
     host.className = 'arh-seller-feedback'; host.dataset.placement = placement;
     host.dataset.version = VERSION; host.dataset.period = '365d';
-    const root = host.attachShadow({mode: 'open'}), view = {host, root, controller: null};
+    const root = host.attachShadow({mode: 'open'});
+    const feedbackLink = '<a target="_blank" rel="noopener"></a>';
+    const rows = ['Average', ...STARS.map((_, i) => `${i + 1}★`)].map((label, stars) => {
+      const rowClass = stars ? '' : ' class="average"', color = stars ? ` style="color:${COLORS[stars - 1]}"` : '';
+      return `<tr${rowClass}><td><span class="rating-label"${color}>${label}</span>${feedbackLink}</td><td>${feedbackLink}</td></tr>`;
+    }).join('');
     root.innerHTML = `<style>
       :host { all: initial; display: block; clear: both; margin: 12px 0; color: #202a35; font: 12px/1.4 system-ui, sans-serif; }
       :host([hidden]) { display: none; } :host([data-placement="profile"]) { max-width: 560px; }
@@ -2210,34 +2644,39 @@
     </style><section aria-label="Seller feedback for the last 12 months">
       <div class="eyebrow">Seller feedback · last 12 months</div><a class="seller-name" target="_blank" rel="noopener"></a>
       <select aria-label="Compare seller feedback" hidden></select>
-      <table><thead><tr><th>Unfiltered</th><th>Filtered</th></tr></thead><tbody></tbody></table>
+      <table><thead><tr><th>Unfiltered</th><th>Filtered</th></tr></thead><tbody>${rows}</tbody></table>
       <div class="status" role="status"></div><div class="note">Unfiltered includes Amazon cross-outs. 4★/5★ use Amazon's published counts when available. ≥ counts and ≈ averages are provisional.</div>
       <button type="button">Pause count</button>
     </section>`;
-    root.querySelector('select').addEventListener('change', event => bindSellerView(view, event.target.value, event.target.selectedOptions[0].textContent));
-    root.querySelector('button').addEventListener('click', () => {
+    const select = root.querySelector('select'), button = root.querySelector('button');
+    const view = {host, select, button, controller: null, status: root.querySelector('.status'), link: root.querySelector('.seller-name'),
+      ratings: [...root.querySelectorAll('tbody tr')].map(row => [...row.querySelectorAll('a')])};
+    select.addEventListener('change', event => bindSellerView(view, event.target.value, event.target.selectedOptions[0].textContent));
+    button.addEventListener('click', () => {
       const controller = view.controller;
-      if (controller.running) {
-        controller.job.pauseRequested = true;
-        if (controller.job.snapshot) controller.job.snapshot.paused = true;
-        controller.job.controller.abort();
-      } else if (controller.following) controller.poll(true);
+      if (controller.running) controller.pause();
+      else if (controller.following) controller.poll(true);
       else controller.start(true);
     });
     return view;
   }
 
   function bindSellerView(view, id, name) {
-    const changed = view.controller?.id !== id || view.name !== name || !view.controller?.views.has(view);
-    if (view.controller?.id !== id) {
-      view.controller?.views.delete(view);
+    let controller = view.controller;
+    if (controller?.id !== id) {
+      controller?.views.delete(view);
       if (!sellerControllers.has(id)) sellerControllers.set(id, new SellerFeedback(id));
-      view.controller = sellerControllers.get(id);
+      controller = sellerControllers.get(id);
+      view.controller = controller;
+    } else if (view.name === name && controller?.views.has(view)) {
+      return;
     }
-    view.controller.views.add(view);
-    view.name = name; view.host.hidden = false; view.host.dataset.seller = id;
-    if (changed) view.controller.renderView(view);
-    if (!view.controller.job) view.controller.start();
+    controller.views.add(view);
+    view.name = name;
+    view.host.hidden = false;
+    view.host.dataset.seller = id;
+    controller.renderView(view);
+    if (!controller.job) controller.start();
   }
 
   function removeSellerView(view) {
@@ -2322,44 +2761,45 @@
       return 'Resume count';
     }
 
-    renderView({host, root, name}) {
+    renderView(view) {
+      const {host, name, ratings, status, button, link: sellerLink} = view;
       const scan = this.snapshot;
-      const refreshing = this.display && sellerScanComplete(this.display) && scan && !sellerScanComplete(scan);
+      const scanComplete = scan && sellerScanComplete(scan);
+      const refreshing = this.display && sellerScanComplete(this.display) && scan && !scanComplete;
       const shown = refreshing ? this.display : scan;
-      if (scan && sellerScanComplete(scan)) this.display = scan;
-      const totals = shown && sellerScanTotals(shown), complete = shown && sellerScanComplete(shown);
+      if (scanComplete) this.display = scan;
+      const totals = shown && sellerScanTotals(shown);
+      const complete = shown === scan ? scanComplete : sellerScanComplete(shown);
       const averages = totals && {all: sellerCountStats(totals.all).mean, counted: sellerCountStats(totals.counted).mean};
-      const body = root.querySelector('tbody'), rows = [];
-      const addRow = (label, values, stars, done, average = false) => {
-        const row = document.createElement('tr'); if (average) row.className = 'average';
-        for (let column = 0; column < 2; column++) {
-          const cell = row.insertCell();
-          if (!column) {
-            const text = document.createElement('span'); text.className = 'rating-label'; text.textContent = label;
-            if (stars) text.style.color = COLORS[stars - 1]; cell.append(text);
-          }
-          const link = document.createElement('a'); link.href = sellerURL(this.id, stars || 0, !!column);
-          link.target = '_blank'; link.rel = 'noopener';
+      const changedSeller = view.renderedSeller !== this.id;
+      for (const [stars, links] of ratings.entries()) {
+        const average = stars === 0, done = average ? complete : shown?.stars[stars - 1].done;
+        const values = average ? averages && [averages.all, averages.counted]
+          : totals && [totals.all[stars - 1], totals.counted[stars - 1]];
+        for (const [column, link] of links.entries()) {
+          const filtered = column === 1;
           const value = values?.[column];
-          if (average) cell.style.color = sellerAverageColor(value);
-          if (value == null) link.textContent = '—';
-          else if (average) link.textContent = `${done ? '' : '≈'}${value.toFixed(2)}★`;
-          else link.textContent = `${done ? '' : '≥'}${value.toLocaleString()}`;
-          if (average) link.title = `${column ? 'Filtered' : 'Unfiltered'} average stars${done ? '' : ' from feedback counted so far'}`;
-          else link.title = `${stars}-star feedback for the last 12 months${column ? '; hide Amazon cross-outs' : '; include Amazon cross-outs'}`;
-          cell.append(link);
+          if (changedSeller) link.href = sellerURL(this.id, stars, filtered);
+          if (average) link.parentElement.style.color = sellerAverageColor(value);
+          let text = '—';
+          if (value != null) {
+            text = average ? `${done ? '' : '≈'}${value.toFixed(2)}★` : `${done ? '' : '≥'}${value.toLocaleString()}`;
+          }
+          const title = average ? `${filtered ? 'Filtered' : 'Unfiltered'} average stars${done ? '' : ' from feedback counted so far'}`
+            : `${stars}-star feedback for the last 12 months${filtered ? '; hide Amazon cross-outs' : '; include Amazon cross-outs'}`;
+          if (link.textContent !== text) link.textContent = text;
+          if (link.title !== title) link.title = title;
         }
-        rows.push(row);
-      };
-      addRow('Average', averages && [averages.all, averages.counted], 0, complete, true);
-      for (let i = 0; i < 5; i++) addRow(`${i + 1}★`, totals && [totals.all[i], totals.counted[i]], i + 1, shown?.stars[i].done);
-      body.replaceChildren(...rows);
-      const current = scan && sellerScanTotals(scan);
-      const status = root.querySelector('.status');
-      status.textContent = this.statusText(shown, totals, complete, refreshing);
+      }
+      const current = scan === shown ? totals : scan && sellerScanTotals(scan);
+      const message = this.statusText(shown, totals, complete, refreshing);
+      if (status.textContent !== message) status.textContent = message;
       status.classList.toggle('error', !!this.error);
-      root.querySelector('button').textContent = this.actionText(complete);
-      const link = root.querySelector('.seller-name'); link.textContent = name; link.href = sellerURL(this.id);
+      const action = this.actionText(complete);
+      if (button.textContent !== action) button.textContent = action;
+      if (sellerLink.textContent !== name) sellerLink.textContent = name;
+      if (changedSeller) sellerLink.href = sellerURL(this.id);
+      view.renderedSeller = this.id;
       host.dataset.totals = totals ? JSON.stringify({...totals, complete: !!complete}) : '';
       host.dataset.progress = current ? JSON.stringify({...current, done: scan.stars.map(star => star.done)}) : '';
       host.dataset.averages = averages ? JSON.stringify({...averages, complete: !!complete}) : '';
@@ -2371,10 +2811,18 @@
       const {id, controller} = job, base = reviewClient(controller.signal, () => job.requests++);
       const client = {...base, request: (...args) => sellerRequests(() => base.request(...args), controller.signal)};
       const cached = await loadSellerScan(id);
-      controller.signal.throwIfAborted();
       if (this.job !== job) return;
       this.restoreSnapshot(job, cached);
+      if (controller.signal.aborted) {
+        if (job.pauseRequested) {
+          job.snapshot ||= newSellerScan(); job.snapshot.paused = true; this.snapshot = job.snapshot;
+          await storeSellerScan(id, job.snapshot);
+        }
+        if (this.job === job) { this.running = false; this.render(); }
+        return;
+      }
       if (cached?.paused && !force) { this.running = false; this.render(); return; }
+      if (cached) this.render();
       const request = createSellerFeedbackRequest(client, job);
       const published = await annualPublished(client, id);
       controller.signal.throwIfAborted();
@@ -2382,19 +2830,19 @@
       const today = new Date().toISOString().slice(0, 10);
       const cachedToday = cached?.day === today;
       const cachedComplete = cached && sellerScanComplete(cached);
-      let firstPages = [];
+      const firstPages = [];
       if (cachedToday && cachedComplete && !force) {
-        const heads = [];
-        await Promise.all(indexes.map(async i => { heads[i] = await request(sellerFeedbackParams(id, i + 1)); }));
+        await Promise.all(indexes.map(async i => {
+          firstPages[i] = await request(sellerFeedbackParams(id, i + 1));
+        }));
         controller.signal.throwIfAborted();
-        const unchanged = indexes.every(i => sellerFeedbackPage(heads[i], i + 1).head === cached.stars[i].head)
+        const unchanged = indexes.every(i => sellerFeedbackPage(firstPages[i], i + 1).head === cached.stars[i].head)
           && (published ? indexes.every(i => published[i] === cached.published?.[i]) : cached.published === null);
         if (unchanged) {
           setSellerPublishedCounts(cached, published);
           await storeSellerScan(id, cached);
           this.snapshot = cached; this.display = cached; this.running = false; this.render(); return;
         }
-        firstPages = heads;
       }
       const resume = cachedToday && !cachedComplete;
       job.snapshot = resume ? cached : newSellerScan(); job.snapshot.paused = false;
@@ -2421,30 +2869,28 @@
       }
     }
 
+    pause() {
+      const {job} = this;
+      job.pauseRequested = true;
+      if (job.snapshot) job.snapshot.paused = true;
+      job.controller.abort();
+    }
+
     async start(force = false) {
       this.job?.controller.abort();
       const job = {id: this.id, controller: new AbortController(), snapshot: null, pauseRequested: false, requests: 0, saveTimer: null, renderTimer: null};
       this.job = job; this.error = ''; this.running = true; this.following = false; this.render();
       try {
-        const cached = await loadSellerScan(this.id);
-        if (this.job !== job) return;
-        if (cached) { this.restoreSnapshot(job, cached); this.render(); }
-        if (job.controller.signal.aborted) {
-          if (job.pauseRequested) {
-            job.snapshot ||= newSellerScan(); job.snapshot.paused = true; this.snapshot = job.snapshot;
-            await storeSellerScan(this.id, job.snapshot);
-          }
-          this.running = false; this.render(); return;
-        }
         if (!navigator.locks?.request) {
           await this.countWithLock(job, force);
           return;
         }
         await navigator.locks.request(sellerCacheKey(this.id), {ifAvailable: true}, async lock => {
-          if (lock) { await this.countWithLock(job, force); return; }
           if (this.job !== job) return;
+          if (lock) { await this.countWithLock(job, force); return; }
           this.running = false; this.following = true; this.pollAt = 0;
           this.render();
+          await this.poll(true);
         });
       } catch (error) {
         if (this.job !== job) return;
@@ -2507,7 +2953,9 @@
     for (const [row, view] of sellerOfferViews) {
       if (!row.isConnected) removeSellerOffer(row, view);
     }
-    for (const row of document.querySelectorAll('#aod-container [id="aod-offer-soldBy"]')) {
+    const container = document.getElementById('aod-container');
+    if (!container) return;
+    for (const row of container.querySelectorAll('[id="aod-offer-soldBy"]')) {
       const link = row.querySelector('a[href*="seller="]'), id = link && sellerIDFromURL(link.getAttribute('href'));
       const previous = sellerOfferViews.get(row);
       if (previous?.sellerID === id) {
@@ -2521,23 +2969,36 @@
     }
   }
 
-  function filterSellerRows() {
+  function observeSellerRows(table) {
+    sellerObserver?.disconnect();
+    sellerObservedTable = table;
+    sellerRowsRollover = Infinity;
+    if (!table) return;
     const params = new URLSearchParams(location.search), filtered = params.get('arhFiltered') === '1';
-    const cutoff = new Date(Date.now() - 365 * DAY).toISOString().slice(0, 10);
-    for (const row of document.querySelectorAll('#feedback-table .feedback-row')) {
-      if (row.id === 'feedback-row-template') continue;
-      const date = parseDate(row.querySelector('.feedback-rater')?.textContent || '');
-      const old = params.get('arhPeriod') === '365d' && date && date < cutoff;
-      if (old || (filtered && row.querySelector('.feedback-text .a-text-strike'))) { row.hidden = true; row.dataset.arhFiltered = '1'; }
-      else if (row.dataset.arhFiltered) { row.hidden = false; delete row.dataset.arhFiltered; }
+    const annual = params.get('arhPeriod') === '365d';
+    const hasFilters = annual || filtered;
+    function filterRows() {
+      const now = Date.now();
+      if (annual) sellerRowsRollover = (Math.floor(now / DAY) + 1) * DAY;
+      const cutoff = new Date(now - 365 * DAY).toISOString().slice(0, 10);
+      for (const row of table.querySelectorAll('.feedback-row')) {
+        if (row.id === 'feedback-row-template') continue;
+        const date = annual && parseDate(row.querySelector('.feedback-rater')?.textContent || '');
+        if ((date && date < cutoff) || (filtered && row.querySelector('.feedback-text .a-text-strike'))) {
+          row.hidden = true; row.dataset.arhFiltered = '1';
+        } else if (row.dataset.arhFiltered) { row.hidden = false; delete row.dataset.arhFiltered; }
+      }
     }
+    if (hasFilters || table.querySelector('[data-arh-filtered]')) filterRows();
+    if (!hasFilters) return;
+    sellerObserver = new MutationObserver(filterRows);
+    sellerObserver.observe(table, {childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class']});
   }
 
   function applyLinkedSellerFilter() {
     const params = new URLSearchParams(location.search);
-    if (params.get('arhPeriod') !== '365d') return;
-    filterSellerRows();
-    if (sellerFilterApplied) return;
+    sellerFilterPending = params.get('arhPeriod') === '365d';
+    if (!sellerFilterPending) return;
     const stars = Number(params.get('arhStars') || 0), period = document.querySelector('#rating-dropdown');
     const nativeStars = document.querySelector('#sentiment-filtering-rating-dropdown-nativeId');
     if (!Number.isInteger(stars) || stars < 0 || stars > 5 || !period || !nativeStars) return;
@@ -2545,34 +3006,36 @@
       period.value = '365d'; period.dispatchEvent(new Event('change', {bubbles: true})); return;
     }
     const wanted = stars ? String(stars) : 'all_star';
-    if (nativeStars.value === wanted) { sellerFilterApplied = true; return; }
+    if (nativeStars.value === wanted) { sellerFilterPending = false; return; }
     document.querySelector(stars ? `#star${stars}` : '#clear_filter')?.click();
   }
 
-  function updateSellerBox(asin) {
+  function updateSellerBox(asin, urlChanged) {
     const profileID = sellerPageID();
-    const button = document.querySelector('#buyNow_feature_div, #buyNow') || document.querySelector('#buy-now-button')?.closest('.a-button');
+    const button = asin && (document.querySelector('#buyNow_feature_div, #buyNow') || document.querySelector('#buy-now-button')?.closest('.a-button'));
     const profileSection = profileID && document.querySelector('#page-section-feedback');
-    if ((!asin || !button) && !profileSection) { if (mainSellerView) removeSellerView(mainSellerView); return; }
+    if (!profileSection && sellerObservedTable) observeSellerRows(null);
+    if (!button && !profileSection) {
+      if (mainSellerView) removeSellerView(mainSellerView);
+      return;
+    }
     const choices = sellerChoices(), merchant = document.querySelector('#sellerProfileTriggerId');
     const merchantURL = merchant && new URL(merchant.getAttribute('href'), location.origin);
     const current = profileID || (merchantURL && sellerIDFromURL(merchantURL.href));
     if (!current || !choices.has(current)) { if (mainSellerView) removeSellerView(mainSellerView); return; }
     if (!mainSellerView) { mainSellerView = makeSellerView(profileSection ? 'profile' : 'product'); mainSellerView.host.id = 'amazon-seller-feedback-counts'; }
-    const {host, root} = mainSellerView;
+    const {host, select} = mainSellerView;
     if (profileSection) {
       if (host.nextElementSibling !== profileSection) profileSection.before(host);
       applyLinkedSellerFilter();
       const table = document.querySelector('#feedback-table');
-      if (table !== sellerObservedTable) {
-        sellerObserver?.disconnect(); sellerObservedTable = table;
-        if (table) { sellerObserver = new MutationObserver(filterSellerRows); sellerObserver.observe(table, {childList: true}); }
-      }
+      if (urlChanged || table !== sellerObservedTable) observeSellerRows(table);
     } else if (button.nextElementSibling !== host) button.after(host);
-    const select = root.querySelector('select');
-    const options = [...choices].map(([id, name]) => `${id}:${name}`).join('|');
+    const entries = [...choices];
+    const options = entries.map(([id, name]) => `${id}:${name}`).join('|');
     if (select.dataset.options !== options) {
-      select.replaceChildren(...[...choices].map(([id, name]) => new Option(name, id))); select.dataset.options = options;
+      select.replaceChildren(...entries.map(([id, name]) => new Option(name, id)));
+      select.dataset.options = options;
     }
     select.hidden = choices.size < 2;
     const product = profileID || merchantURL?.searchParams.get('asin') || asin;
@@ -2583,15 +3046,15 @@
     bindSellerView(mainSellerView, id, choices.get(id)); select.value = id;
   }
 
+  let pageURL = null, pageTimer = null;
   function checkProduct() {
+    const urlChanged = pageURL !== location.href;
+    pageURL = location.href;
+    if (urlChanged) sellerFilterPending = false;
     const asin = asinFromURL();
     updateInlineReviewAverage(asin);
-    updateSellerBox(asin);
+    updateSellerBox(asin, urlChanged);
     updateSellerOffers();
-    for (const controller of sellerControllers.values()) {
-      if (controller.following) controller.poll();
-      else if (controller.running && sellerRequests.state.until > Date.now()) controller.render();
-    }
     if (asin === currentASIN) return;
     currentASIN = asin;
     if (!asin) { activeController?.abort(); host.remove(); return; }
@@ -2600,6 +3063,30 @@
   }
   if (/^\/(?:s(?:\/|$)|hz\/mobile\/mission(?:\/|$)|mh(?:\/|$))/.test(location.pathname)) startListingRatings();
   checkProduct();
-  // Variant selection can replace the ASIN without a full page navigation.
-  setInterval(checkProduct, 1000);
+  const sellerMounts = '#sellerProfileTriggerId, #seller-name, #aod-container, a[href*="seller="]';
+  const pageMounts = `#averageCustomerReviews_feature_div, #averageCustomerReviews, #ask_feature_div, #buyNow_feature_div,
+    #buyNow, #buy-now-button, #page-section-feedback, #feedback-table, #rating-dropdown,
+    #sentiment-filtering-rating-dropdown-nativeId, ${sellerMounts}`;
+  new MutationObserver(changes => {
+    if (pageTimer !== null) return;
+    const relevant = changes.some(({target, type, addedNodes, removedNodes, oldValue}) => {
+      if (type === 'attributes') return target.matches(pageMounts) || !!oldValue?.includes('seller=');
+      const element = target.nodeType === 1 ? target : target.parentElement;
+      if (element?.closest(sellerMounts)) return true;
+      return [...addedNodes, ...removedNodes].some(node => node.nodeType === 1
+        && (node.matches(pageMounts) || (node.firstElementChild && node.querySelector(pageMounts))));
+    });
+    if (relevant) pageTimer = setTimeout(() => { pageTimer = null; checkProduct(); }, 100);
+  }).observe(document.body, {childList: true, subtree: true, characterData: true, attributes: true,
+    attributeFilter: ['id', 'href'], attributeOldValue: true});
+  // URL changes do not always arrive with a DOM mutation.
+  setInterval(() => {
+    if (pageURL !== location.href) checkProduct();
+    else if (sellerFilterPending) applyLinkedSellerFilter();
+    if (Date.now() >= sellerRowsRollover) observeSellerRows(sellerObservedTable);
+    for (const controller of sellerControllers.values()) {
+      if (controller.following) controller.poll();
+      else if (controller.running && sellerRequests.state.until > Date.now()) controller.render();
+    }
+  }, 1000);
 })();

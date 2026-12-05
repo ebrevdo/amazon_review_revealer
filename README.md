@@ -18,9 +18,7 @@ The written reviews and seller feedback are on Amazon, but spread across long li
 
 **For example,** one real product in the test data averages 3.55 stars across 173 written reviews. Split by date, the picture changes: 4.38 stars and no one-star reviews through 2023, then 3.38 stars and 38 one-star reviews from January 2024 on.
 
-![Review history chart with five colored bars per month, from August 2022 to October 2026](artifacts/product-pagination-fixed-fixture.png)
-
-*That product's reviews in the chart, shown on a local test page. The 4.8 rating at the top left is a placeholder, not Amazon's real rating.*
+![Cumulative review chart with five colored lines, one per star rating, from August 2022 to October 2026](artifacts/product-pagination-fixed-fixture.png)
 
 ## What it adds
 
@@ -28,9 +26,9 @@ The written reviews and seller feedback are on Amazon, but spread across long li
 
 Click **Review history** at the bottom right of a product page to open the chart.
 
-- **See each rating over time:** each period has five bars, red for one star through green for five. Periods are grouped by day, week, or month, automatically or by your choice.
-- **Read the reviews behind a bar:** click a bar to see the collected reviews with that rating from that period.
-- **Compare large and small counts:** the default logarithmic scale keeps small counts visible next to large ones, and a linear scale is also available. Labels and hover values always show actual counts.
+- **See each rating over time.** Five colored lines show the running total for each star rating through each day, week, or month.
+- **Read the reviews behind a point.** Select a point to see the reviews added in that period. When ratings share a point, the chart lets you choose which to open.
+- **Compare large and small counts.** The default logarithmic scale uses `log(1 + count)` so zero stays on the chart. The axis and hover labels show actual counts. A linear scale is also available.
 - **See the collected average:** the average and review count appear in the chart and beneath Amazon's own rating.
 - **Export the data:** download dates and star ratings as a CSV file.
 
@@ -40,9 +38,9 @@ Incomplete scans save their place. When you return, the script checks the newest
 
 ### Collected ratings on product listings
 
-Search and recommendation pages, including **Keep shopping for**, show each product's collected average and review count on its card. Collection starts when a product comes into view and continues if you scroll away.
+Search and recommendation pages, including **Keep shopping for**, show saved averages and review counts on product cards. Select the star inside a speech bubble in the lower-right corner of a product image to collect its reviews. The icon becomes a circular arrow when results are available. Select it to refresh them. A collection you've started continues if you scroll away.
 
-Variants in a verified product family share one collection, including searches of their individual review lists. If collection fails or remains partial, click **Retry collection** on a card to try again from saved progress. Errors appear beneath the collected rating.
+Variants in a verified product family share one collection, including searches of their individual review lists. If collection fails or remains partial, select the icon again to retry from saved progress. Errors appear beneath the collected rating.
 
 ![Product cards showing Amazon's rating and, beneath it, a collected rating and review count](artifacts/listing-aligned-sort-fixture.png)
 
@@ -54,7 +52,7 @@ Use the dropdown to sort the page:
 - **Collected reviews: most first**
 - **Amazon order** restores the original order
 
-When sorting by collected data, products not yet collected come first so they get checked. Products confirmed to have no written reviews sort below those with collected reviews. Carousel products sort within their own row.
+When sorting by collected data, products awaiting collection come first. Products confirmed to have no written reviews sort below those with collected reviews. Carousel products sort within their own row.
 
 ### Seller feedback with and without cross-outs
 
@@ -75,7 +73,7 @@ Click any count to open the matching feedback on Amazon. Large sellers take long
 2. Add [amazon-review-history.user.js](amazon-review-history.user.js) to it.
 3. Sign in to Amazon.com and open a product page.
 
-Collection starts automatically. The **Review history** button gets a deep-blue outline when there's history to view. When you come back to a product, saved results appear right away and refresh in the background.
+On product pages, collection starts automatically. The **Review history** button gets a deep-blue outline when there's history to view. When you come back to a product page, saved results appear right away and refresh in the background.
 
 ## Reading the results
 
@@ -86,7 +84,7 @@ Collection starts automatically. The **Review history** button gets a deep-blue 
 ## Privacy and limits
 
 - **Your results stay in your browser.** The script saves them locally and doesn't send them anywhere. Its only network requests are to Amazon.
-- **Requests use your Amazon session.** Amazon may ask you to sign in or complete a CAPTCHA. Product review requests pause together when this happens. Click **Open reviews** to resolve it on Amazon, then **Resume collection**. For seller feedback, use **Resume count** in the seller box. Temporary request failures use shared backoff and bounded retries.
+- **Requests use your Amazon session.** Amazon may ask you to sign in or complete a CAPTCHA. Product review requests pause together when this happens. Click **Open reviews** to resolve it on Amazon, then **Resume collection** in the chart or use the icon on the product card. For seller feedback, use **Resume count** in the seller box. Temporary request failures use shared backoff and bounded retries.
 - **It only supports Amazon.com in English.** It's unofficial and depends on how Amazon's pages work, so changes on Amazon's side can break it.
 
 ## Development
